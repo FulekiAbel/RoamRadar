@@ -21,7 +21,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
         api_key: Optional[str] = None,
         client: Optional[httpx.AsyncClient] = None,
     ):
-        self.api_key = api_key or settings.SERPAPI_API_KEY
+        self.api_key = settings.SERPAPI_API_KEY if api_key is None else api_key
         self._client = client
 
     async def verify_deal(self, deal: FlightDeal) -> FlightDeal:

@@ -41,7 +41,7 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
         token: Optional[str] = None,
         client: Optional[httpx.AsyncClient] = None,
     ):
-        self.token = token or settings.TRAVELPAYOUTS_TOKEN
+        self.token = settings.TRAVELPAYOUTS_TOKEN if token is None else token
         self._client = client
 
     async def discover_deals(

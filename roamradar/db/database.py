@@ -60,19 +60,24 @@ DEFAULT_SEARCH_TARGETS = [
 
 
 def init_db(target_engine=None, seed: bool = True) -> None:
-    """Create all tables and seed default targets if the table is empty."""
+    """Create all tables, seed default targets if the table is empty, and clean up duplicate deals."""
+    from roamradar.db.repository import cleanup_duplicate_deals
+
     db_engine = target_engine or engine
     Base.metadata.create_all(bind=db_engine)
 
-    if seed:
-        session_factory = sessionmaker(bind=db_engine)
-        with session_factory() as session:
+    session_factory = sessionmaker(bind=db_engine)
+    with session_factory() as session:
+        if seed:
             count = session.query(SearchTargetORM).count()
             if count == 0:
                 for target_data in DEFAULT_SEARCH_TARGETS:
                     target = SearchTargetORM(**target_data)
                     session.add(target)
                 session.commit()
+
+        # Clean up any existing duplicate deals
+        cleanup_duplicate_deals(session)
 
 
 @contextmanager

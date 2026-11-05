@@ -148,12 +148,17 @@
 
     <!-- TAB 1: Discovered Deals Feed -->
     <section id="panelDeals" class="space-y-4">
+      <!-- Quick Filter Destination Pills -->
+      <div id="quickFilterPills" class="flex items-center space-x-2 overflow-x-auto pb-1 text-xs">
+        <!-- Rendered dynamically by app.js -->
+      </div>
+
       <!-- Filter Bar -->
       <div class="flex flex-wrap items-center justify-between gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-800">
         <div class="flex items-center space-x-3 flex-wrap gap-y-2">
           <div class="flex items-center space-x-2">
             <label class="text-xs text-slate-400 font-medium">Destination:</label>
-            <select id="filterDestination" onchange="loadDeals()" class="bg-slate-800 border border-slate-700 text-xs rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500">
+            <select id="filterDestination" onchange="onDestinationSelectChange()" class="bg-slate-800 border border-slate-700 text-xs rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500">
               <option value="">All Destinations</option>
             </select>
           </div>
@@ -179,10 +184,10 @@
         </button>
       </div>
 
-      <!-- Deals Grid / Cards -->
-      <div id="dealsContainer" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <!-- Deals Sections Grouped by Destination -->
+      <div id="dealsContainer" class="space-y-8">
         <!-- Rendered dynamically by app.js -->
-        <div class="col-span-full py-16 text-center text-slate-500">
+        <div class="py-16 text-center text-slate-500">
           <i class="fa-solid fa-spinner fa-spin text-2xl text-cyan-500 mb-2"></i>
           <p>Loading flight deals...</p>
         </div>

@@ -91,11 +91,46 @@ def delete_target(db: Session, target_id: int) -> bool:
 def save_deal(
     db: Session, deal: FlightDeal, target_id: Optional[int] = None
 ) -> DiscoveredDealORM:
-    """Persist a discovered flight deal."""
+    """Persist or update a discovered flight deal, preventing duplicates."""
+    orig = deal.origin.upper()
+    dest = deal.destination.upper()
+
+    existing = (
+        db.query(DiscoveredDealORM)
+        .filter(
+            DiscoveredDealORM.origin == orig,
+            DiscoveredDealORM.destination == dest,
+            DiscoveredDealORM.departure_date == deal.departure_date,
+            DiscoveredDealORM.return_date == deal.return_date,
+        )
+        .first()
+    )
+
+    now = datetime.now(timezone.utc)
+    disc_at = deal.discovered_at or now
+
+    if existing:
+        # Update with better/latest deal details
+        existing.price = min(existing.price, deal.price)
+        existing.airline = deal.airline
+        if deal.flight_number:
+            existing.flight_number = deal.flight_number
+        if deal.booking_url:
+            existing.booking_url = deal.booking_url
+        existing.is_verified = deal.is_verified or existing.is_verified
+        existing.duration_nights = deal.duration_nights
+        existing.currency = deal.currency
+        existing.discovered_at = disc_at
+        if target_id is not None:
+            existing.target_id = target_id
+        db.commit()
+        db.refresh(existing)
+        return existing
+
     deal_orm = DiscoveredDealORM(
         target_id=target_id,
-        origin=deal.origin.upper(),
-        destination=deal.destination.upper(),
+        origin=orig,
+        destination=dest,
         departure_date=deal.departure_date,
         return_date=deal.return_date,
         duration_nights=deal.duration_nights,
@@ -105,12 +140,47 @@ def save_deal(
         currency=deal.currency,
         booking_url=deal.booking_url,
         is_verified=deal.is_verified,
-        discovered_at=deal.discovered_at or datetime.now(timezone.utc),
+        discovered_at=disc_at,
     )
     db.add(deal_orm)
     db.commit()
     db.refresh(deal_orm)
     return deal_orm
+
+
+def cleanup_duplicate_deals(db: Session) -> int:
+    """Find and remove duplicate deals sharing (origin, destination, departure_date, return_date).
+
+    Retains the deal with the lowest price (and highest verification / newest ID)
+    and removes duplicate rows. Returns the count of deleted rows.
+    """
+    all_deals = (
+        db.query(DiscoveredDealORM)
+        .order_by(
+            DiscoveredDealORM.price.asc(),
+            DiscoveredDealORM.is_verified.desc(),
+            DiscoveredDealORM.id.desc(),
+        )
+        .all()
+    )
+
+    seen = {}
+    duplicates = []
+
+    for deal in all_deals:
+        key = (deal.origin, deal.destination, deal.departure_date, deal.return_date)
+        if key in seen:
+            duplicates.append(deal)
+        else:
+            seen[key] = deal
+
+    deleted_count = len(duplicates)
+    if deleted_count > 0:
+        for dup in duplicates:
+            db.delete(dup)
+        db.commit()
+
+    return deleted_count
 
 
 def get_recent_deals(db: Session, limit: int = 50) -> List[DiscoveredDealORM]:

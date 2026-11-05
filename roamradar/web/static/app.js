@@ -5,6 +5,19 @@
 let allDeals = [];
 let allTargets = [];
 
+const DESTINATION_META = {
+  LON: { name: "London", flag: "🇬🇧" },
+  FCO: { name: "Rome", flag: "🇮🇹" },
+  PAR: { name: "Paris", flag: "🇫🇷" },
+  BRU: { name: "Brussels", flag: "🇧🇪" },
+  VCE: { name: "Venice", flag: "🇮🇹" },
+  BCN: { name: "Barcelona", flag: "🇪🇸" },
+  MAD: { name: "Madrid", flag: "🇪🇸" },
+  AMS: { name: "Amsterdam", flag: "🇳🇱" },
+  BER: { name: "Berlin", flag: "🇩🇪" },
+  MXP: { name: "Milan", flag: "🇮🇹" },
+};
+
 // Initialize dashboard on load
 document.addEventListener('DOMContentLoaded', () => {
   initDashboard();
@@ -89,13 +102,23 @@ function showToast(message, isError = false) {
 }
 
 // -------------------------------------------------------------
-// Deals Management & Rendering
+// Deals Management, Grouping & Rendering
 // -------------------------------------------------------------
+function setDestinationFilter(dest) {
+  const select = document.getElementById('filterDestination');
+  if (select) select.value = dest;
+  loadDeals();
+}
+
+function onDestinationSelectChange() {
+  loadDeals();
+}
+
 async function loadDeals() {
   const destFilter = document.getElementById('filterDestination').value;
   const verifiedOnly = document.getElementById('filterVerifiedOnly').checked;
 
-  let url = `/api/deals?limit=100`;
+  let url = `/api/deals?limit=500`;
   if (destFilter) url += `&destination=${encodeURIComponent(destFilter)}`;
   if (verifiedOnly) url += `&verified_only=true`;
 
@@ -111,13 +134,129 @@ async function loadDeals() {
   }
 }
 
+function renderQuickFilterPills() {
+  const pillsContainer = document.getElementById('quickFilterPills');
+  if (!pillsContainer) return;
+
+  const currentFilter = document.getElementById('filterDestination').value;
+
+  // Count deals per destination
+  const counts = {};
+  for (const deal of allDeals) {
+    counts[deal.destination] = (counts[deal.destination] || 0) + 1;
+  }
+
+  // Collect destination codes from targets and deals
+  const destSet = new Set(Object.keys(counts));
+  allTargets.forEach(t => destSet.add(t.destination_code));
+  const destinations = Array.from(destSet).sort();
+
+  const allActive = !currentFilter
+    ? 'bg-cyan-500 text-white font-bold shadow-sm shadow-cyan-500/20'
+    : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700';
+
+  let html = `
+    <button onclick="setDestinationFilter('')" class="px-3 py-1.5 rounded-lg text-xs transition flex items-center space-x-1.5 shrink-0 ${allActive}">
+      <span>All Flights</span>
+      <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-800/80 text-cyan-200">${allDeals.length}</span>
+    </button>
+  `;
+
+  for (const dest of destinations) {
+    const meta = DESTINATION_META[dest];
+    const target = allTargets.find(t => t.destination_code === dest);
+    const name = meta?.name || target?.destination_name || dest;
+    const flag = meta?.flag || '✈️';
+    const count = counts[dest] || 0;
+    const isSelected = currentFilter === dest;
+    const pillClass = isSelected
+      ? 'bg-cyan-500 text-white font-bold shadow-sm shadow-cyan-500/20'
+      : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700';
+
+    html += `
+      <button onclick="setDestinationFilter('${dest}')" class="px-3 py-1.5 rounded-lg text-xs transition flex items-center space-x-1.5 shrink-0 whitespace-nowrap ${pillClass}">
+        <span>${flag} ${name}</span>
+        <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-800/80 text-cyan-200">${count}</span>
+      </button>
+    `;
+  }
+
+  pillsContainer.innerHTML = html;
+}
+
+function renderDealCard(deal) {
+  const isVerified = deal.is_verified;
+  const badgeHtml = isVerified
+    ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60">
+         <i class="fa-solid fa-circle-check mr-1"></i> Verified
+       </span>`
+    : `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950 text-amber-400 border border-amber-800/60">
+         <i class="fa-regular fa-clock mr-1"></i> Candidate
+       </span>`;
+
+  const googleFlightsBtn = `
+    <a href="${deal.google_flights_url || '#'}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 font-semibold text-xs border border-blue-500/30 transition flex items-center justify-center space-x-1.5" title="Search exact dates on Google Flights">
+      <i class="fa-brands fa-google text-[11px]"></i>
+      <span>Google Flights</span>
+      <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
+    </a>
+  `;
+
+  const aviasalesBtn = deal.booking_url
+    ? `<a href="${deal.booking_url}" target="_blank" rel="noopener noreferrer" class="text-center py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs border border-slate-700 transition flex items-center justify-center space-x-1" title="View on Aviasales">
+         <span>Aviasales</span>
+         <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
+       </a>`
+    : '';
+
+  return `
+    <div class="bg-slate-900 border border-slate-800 hover:border-slate-700/80 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col justify-between space-y-3.5">
+      <div class="flex items-start justify-between">
+        <div>
+          <div class="flex items-center space-x-2">
+            <span class="text-base font-extrabold text-white">${deal.origin}</span>
+            <i class="fa-solid fa-arrow-right text-xs text-cyan-400"></i>
+            <span class="text-base font-extrabold text-cyan-300">${deal.destination}</span>
+          </div>
+          <p class="text-xs text-slate-400 mt-0.5">${deal.airline} ${deal.flight_number ? `(${deal.flight_number})` : ''}</p>
+        </div>
+        <div class="text-right">
+          <span class="text-xl font-black text-emerald-400">€${deal.price.toFixed(2)}</span>
+          <div class="mt-1">${badgeHtml}</div>
+        </div>
+      </div>
+
+      <div class="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5 text-xs grid grid-cols-2 gap-2 text-slate-300">
+        <div>
+          <span class="text-[10px] uppercase tracking-wider text-slate-500 block">Travel Dates</span>
+          <span class="font-medium text-slate-200">${deal.departure_date}</span>
+          <span class="text-slate-500 text-[10px] block">➔ ${deal.return_date}</span>
+        </div>
+        <div class="text-right">
+          <span class="text-[10px] uppercase tracking-wider text-slate-500 block">Duration</span>
+          <span class="font-bold text-slate-200">${deal.duration_nights} nights stay</span>
+          <span class="text-[10px] text-slate-500 block">Round-trip</span>
+        </div>
+      </div>
+
+      <div class="flex items-center space-x-2 pt-0.5">
+        ${googleFlightsBtn}
+        ${aviasalesBtn}
+      </div>
+    </div>
+  `;
+}
+
 function renderDeals() {
   const container = document.getElementById('dealsContainer');
   const sortOption = document.getElementById('sortOption').value;
+  const currentFilter = document.getElementById('filterDestination').value;
+
+  renderQuickFilterPills();
 
   if (!allDeals || allDeals.length === 0) {
     container.innerHTML = `
-      <div class="col-span-full py-16 text-center text-slate-500 bg-slate-900/30 rounded-2xl border border-slate-800">
+      <div class="py-16 text-center text-slate-500 bg-slate-900/30 rounded-2xl border border-slate-800">
         <i class="fa-solid fa-plane-slash text-3xl text-slate-600 mb-2"></i>
         <p class="text-sm font-medium text-slate-400">No qualifying deals discovered yet</p>
         <p class="text-xs text-slate-600 mt-1">Click "Scan Now" to sweep available flights across targets.</p>
@@ -127,78 +266,91 @@ function renderDeals() {
     return;
   }
 
-  // Sorting
-  const sortedDeals = [...allDeals].sort((a, b) => {
-    if (sortOption === 'price_asc') return a.price - b.price;
-    if (sortOption === 'date_asc') return a.departure_date.localeCompare(b.departure_date);
-    if (sortOption === 'duration_asc') return a.duration_nights - b.duration_nights;
-    return 0;
-  });
+  // Filter deals based on destination
+  const filteredDeals = currentFilter
+    ? allDeals.filter(d => d.destination === currentFilter)
+    : allDeals;
 
-  document.getElementById('tabDealsBadge').textContent = sortedDeals.length;
+  document.getElementById('tabDealsBadge').textContent = filteredDeals.length;
 
-  container.innerHTML = sortedDeals.map(deal => {
-    const isVerified = deal.is_verified;
-    const badgeHtml = isVerified
-      ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60">
-           <i class="fa-solid fa-circle-check mr-1"></i> Verified
-         </span>`
-      : `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950 text-amber-400 border border-amber-800/60">
-           <i class="fa-regular fa-clock mr-1"></i> Candidate
-         </span>`;
-
-    const googleFlightsBtn = `
-      <a href="${deal.google_flights_url || '#'}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 font-semibold text-xs border border-blue-500/30 transition flex items-center justify-center space-x-1.5" title="Search exact dates on Google Flights">
-        <i class="fa-brands fa-google text-[11px]"></i>
-        <span>Google Flights</span>
-        <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
-      </a>
+  if (filteredDeals.length === 0) {
+    container.innerHTML = `
+      <div class="py-12 text-center text-slate-500 bg-slate-900/30 rounded-2xl border border-slate-800">
+        <p class="text-sm font-medium text-slate-400">No deals found matching the current filter (${currentFilter})</p>
+        <button onclick="setDestinationFilter('')" class="mt-2 text-xs text-cyan-400 underline hover:text-cyan-300">View all destinations</button>
+      </div>
     `;
+    return;
+  }
 
-    const aviasalesBtn = deal.booking_url
-      ? `<a href="${deal.booking_url}" target="_blank" rel="noopener noreferrer" class="text-center py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs border border-slate-700 transition flex items-center justify-center space-x-1" title="View on Aviasales">
-           <span>Aviasales</span>
-           <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
-         </a>`
+  // Group deals by destination code
+  const groups = {};
+  for (const deal of filteredDeals) {
+    if (!groups[deal.destination]) groups[deal.destination] = [];
+    groups[deal.destination].push(deal);
+  }
+
+  // Sort destination groups alphabetically
+  const destKeys = Object.keys(groups).sort();
+
+  let html = '';
+
+  for (const destCode of destKeys) {
+    const deals = groups[destCode];
+
+    // Sort deals in this group according to selected sort option
+    deals.sort((a, b) => {
+      if (sortOption === 'price_asc') return a.price - b.price;
+      if (sortOption === 'date_asc') return a.departure_date.localeCompare(b.departure_date);
+      if (sortOption === 'duration_asc') return a.duration_nights - b.duration_nights;
+      return 0;
+    });
+
+    const meta = DESTINATION_META[destCode];
+    const target = allTargets.find(t => t.destination_code === destCode);
+    const destName = meta?.name || target?.destination_name || destCode;
+    const flag = meta?.flag || '✈️';
+    const cheapestPrice = Math.min(...deals.map(d => d.price));
+
+    const ceilingBadge = target
+      ? `<span class="px-2.5 py-0.5 rounded-full text-xs bg-slate-800 text-slate-400 border border-slate-700">Threshold: ≤ €${target.max_price.toFixed(2)}</span>`
       : '';
 
-    return `
-      <div class="bg-slate-900 border border-slate-800 hover:border-slate-700/80 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col justify-between space-y-3.5">
-        <div class="flex items-start justify-between">
-          <div>
-            <div class="flex items-center space-x-2">
-              <span class="text-base font-extrabold text-white">${deal.origin}</span>
-              <i class="fa-solid fa-arrow-right text-xs text-cyan-400"></i>
-              <span class="text-base font-extrabold text-cyan-300">${deal.destination}</span>
+    html += `
+      <div class="space-y-3.5">
+        <!-- Destination Section Header -->
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
+          <div class="flex items-center space-x-2.5">
+            <span class="text-xl">${flag}</span>
+            <div>
+              <div class="flex items-center space-x-2">
+                <h3 class="text-base font-bold text-white">${destName}</h3>
+                <span class="font-mono text-xs text-cyan-400 font-semibold">(${destCode})</span>
+              </div>
+              <p class="text-[11px] text-slate-500">Round trips from BUD</p>
             </div>
-            <p class="text-xs text-slate-400 mt-0.5">${deal.airline} ${deal.flight_number ? `(${deal.flight_number})` : ''}</p>
           </div>
-          <div class="text-right">
-            <span class="text-xl font-black text-emerald-400">€${deal.price.toFixed(2)}</span>
-            <div class="mt-1">${badgeHtml}</div>
+
+          <div class="flex items-center space-x-2 flex-wrap gap-y-1">
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-cyan-950 text-cyan-300 border border-cyan-800/60">
+              ${deals.length} ${deals.length === 1 ? 'Deal' : 'Deals'}
+            </span>
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-950 text-emerald-400 border border-emerald-800/60">
+              Cheapest: €${cheapestPrice.toFixed(2)}
+            </span>
+            ${ceilingBadge}
           </div>
         </div>
 
-        <div class="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5 text-xs grid grid-cols-2 gap-2 text-slate-300">
-          <div>
-            <span class="text-[10px] uppercase tracking-wider text-slate-500 block">Travel Dates</span>
-            <span class="font-medium text-slate-200">${deal.departure_date}</span>
-            <span class="text-slate-500 text-[10px] block">➔ ${deal.return_date}</span>
-          </div>
-          <div class="text-right">
-            <span class="text-[10px] uppercase tracking-wider text-slate-500 block">Duration</span>
-            <span class="font-bold text-slate-200">${deal.duration_nights} nights stay</span>
-            <span class="text-[10px] text-slate-500 block">Round-trip</span>
-          </div>
-        </div>
-
-        <div class="flex items-center space-x-2 pt-0.5">
-          ${googleFlightsBtn}
-          ${aviasalesBtn}
+        <!-- Cards Grid for this Destination -->
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          ${deals.map(d => renderDealCard(d)).join('')}
         </div>
       </div>
     `;
-  }).join('');
+  }
+
+  container.innerHTML = html;
 }
 
 function updateDealsMetrics() {
@@ -291,6 +443,7 @@ function renderTargets() {
 
 function updateFilterDropdown() {
   const select = document.getElementById('filterDestination');
+  if (!select) return;
   const currentVal = select.value;
   select.innerHTML = '<option value="">All Destinations</option>';
   allTargets.forEach(t => {
@@ -502,4 +655,3 @@ async function triggerManualScan() {
     text.textContent = 'Scan Now';
   }
 }
-

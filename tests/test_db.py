@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from roamradar.core.models import FlightDeal
 from roamradar.db.database import init_db
 from roamradar.db.repository import (
+    cleanup_duplicate_deals,
     delete_target,
     finish_check_run,
     get_active_targets,
@@ -110,12 +111,82 @@ def test_save_and_retrieve_deals(memory_db):
         price=42.0,
     )
 
-    save_deal(memory_db, deal1)
-    save_deal(memory_db, deal2)
+    saved1 = save_deal(memory_db, deal1)
+    saved2 = save_deal(memory_db, deal2)
 
     recent = get_recent_deals(memory_db, limit=10)
     assert len(recent) == 2
     assert {r.destination for r in recent} == {"LON", "FCO"}
+
+    # Upserting deal1 with updated price should NOT create a duplicate row
+    deal1_cheaper = deal1.model_copy(update={"price": 32.0, "is_verified": True})
+    updated1 = save_deal(memory_db, deal1_cheaper)
+    assert updated1.id == saved1.id
+    assert updated1.price == 32.0
+    assert updated1.is_verified is True
+
+    recent_after = get_recent_deals(memory_db, limit=10)
+    assert len(recent_after) == 2
+
+
+def test_cleanup_duplicate_deals(memory_db):
+    from roamradar.db.schema import DiscoveredDealORM
+    from datetime import datetime, timezone
+
+    # Force insert duplicate rows directly
+    now = datetime.now(timezone.utc)
+    dup1 = DiscoveredDealORM(
+        origin="BUD",
+        destination="PAR",
+        departure_date=date(2026, 12, 15),
+        return_date=date(2026, 12, 19),
+        duration_nights=4,
+        airline="Ryanair",
+        price=85.0,
+        currency="EUR",
+        is_verified=False,
+        discovered_at=now,
+    )
+    dup2 = DiscoveredDealORM(
+        origin="BUD",
+        destination="PAR",
+        departure_date=date(2026, 12, 15),
+        return_date=date(2026, 12, 19),
+        duration_nights=4,
+        airline="Ryanair",
+        price=65.0,  # Lower price: should be kept
+        currency="EUR",
+        is_verified=True,
+        discovered_at=now,
+    )
+    dup3 = DiscoveredDealORM(
+        origin="BUD",
+        destination="PAR",
+        departure_date=date(2026, 12, 15),
+        return_date=date(2026, 12, 19),
+        duration_nights=4,
+        airline="Ryanair",
+        price=90.0,
+        currency="EUR",
+        is_verified=False,
+        discovered_at=now,
+    )
+    memory_db.add_all([dup1, dup2, dup3])
+    memory_db.commit()
+
+    # Verify 3 duplicate rows exist
+    par_deals = memory_db.query(DiscoveredDealORM).filter(DiscoveredDealORM.destination == "PAR").all()
+    assert len(par_deals) == 3
+
+    # Cleanup duplicates
+    deleted = cleanup_duplicate_deals(memory_db)
+    assert deleted == 2
+
+    # Verify only 1 row remains and it has the lowest price
+    remaining = memory_db.query(DiscoveredDealORM).filter(DiscoveredDealORM.destination == "PAR").all()
+    assert len(remaining) == 1
+    assert remaining[0].price == 65.0
+    assert remaining[0].is_verified is True
 
 
 def test_deduplication_and_alert_history(memory_db):

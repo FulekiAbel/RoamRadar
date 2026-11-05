@@ -74,7 +74,7 @@ def test_mock_provider_verification():
 
 def test_travelpayouts_missing_token():
     async def _run():
-        provider = TravelpayoutsDataApiProvider(token=None)
+        provider = TravelpayoutsDataApiProvider(token="")
         target = SearchTarget(
             destination_code="LON",
             destination_name="London",
@@ -182,7 +182,7 @@ def test_travelpayouts_handles_rate_limit():
 
 def test_serpapi_missing_key():
     async def _run():
-        provider = SerpApiGoogleFlightsProvider(api_key=None)
+        provider = SerpApiGoogleFlightsProvider(api_key="")
         deal = FlightDeal(
             origin="BUD",
             destination="LON",
