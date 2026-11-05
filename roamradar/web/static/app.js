@@ -12,10 +12,32 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function initDashboard() {
   await Promise.all([
+    loadProviderStatus(),
     loadTargets(),
     loadDeals(),
     loadRuns(),
   ]);
+}
+
+async function loadProviderStatus() {
+  const pill = document.getElementById('providerStatusPill');
+  if (!pill) return;
+  try {
+    const res = await fetch('/api/status');
+    if (!res.ok) throw new Error('Status request failed');
+    const data = await res.json();
+    if (data.discovery_mode === 'live') {
+      pill.className = 'px-2.5 py-0.5 text-xs font-semibold rounded-full bg-emerald-950/70 text-emerald-400 border border-emerald-800/80 flex items-center space-x-1.5';
+      pill.title = 'Connected to Travelpayouts live data API';
+      pill.innerHTML = '<span class="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span><span>Live Flight Data</span>';
+    } else {
+      pill.className = 'px-2.5 py-0.5 text-xs font-semibold rounded-full bg-amber-950/70 text-amber-400 border border-amber-800/80 flex items-center space-x-1.5 cursor-help';
+      pill.title = 'No API keys configured in .env. Showing simulated test flights.';
+      pill.innerHTML = '<i class="fa-solid fa-triangle-exclamation text-amber-400 text-[10px]"></i><span>Demo / Mock Data</span>';
+    }
+  } catch (err) {
+    console.warn('Could not load provider status:', err);
+  }
 }
 
 // -------------------------------------------------------------
@@ -125,14 +147,20 @@ function renderDeals() {
            <i class="fa-regular fa-clock mr-1"></i> Candidate
          </span>`;
 
-    const bookingBtn = deal.booking_url
-      ? `<a href="${deal.booking_url}" target="_blank" rel="noopener noreferrer" class="w-full text-center py-2 px-3 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/40 text-cyan-300 font-semibold text-xs border border-cyan-500/30 transition flex items-center justify-center space-x-1.5">
-           <span>View Flight Deal</span>
-           <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i>
+    const googleFlightsBtn = `
+      <a href="${deal.google_flights_url || '#'}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 font-semibold text-xs border border-blue-500/30 transition flex items-center justify-center space-x-1.5" title="Search exact dates on Google Flights">
+        <i class="fa-brands fa-google text-[11px]"></i>
+        <span>Google Flights</span>
+        <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
+      </a>
+    `;
+
+    const aviasalesBtn = deal.booking_url
+      ? `<a href="${deal.booking_url}" target="_blank" rel="noopener noreferrer" class="text-center py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs border border-slate-700 transition flex items-center justify-center space-x-1" title="View on Aviasales">
+           <span>Aviasales</span>
+           <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
          </a>`
-      : `<button disabled class="w-full text-center py-2 px-3 rounded-lg bg-slate-800 text-slate-500 font-semibold text-xs cursor-not-allowed">
-           No Link Available
-         </button>`;
+      : '';
 
     return `
       <div class="bg-slate-900 border border-slate-800 hover:border-slate-700/80 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col justify-between space-y-3.5">
@@ -164,8 +192,9 @@ function renderDeals() {
           </div>
         </div>
 
-        <div>
-          ${bookingBtn}
+        <div class="flex items-center space-x-2 pt-0.5">
+          ${googleFlightsBtn}
+          ${aviasalesBtn}
         </div>
       </div>
     `;
@@ -438,25 +467,30 @@ async function triggerManualScan() {
   const spinner = document.getElementById('scanSpinner');
   const icon = document.getElementById('scanIcon');
   const text = document.getElementById('scanBtnText');
+  const verifyCheckbox = document.getElementById('scanVerifyCheckbox');
 
   scanBtn.disabled = true;
   spinner.classList.remove('hidden');
   icon.classList.add('hidden');
   text.textContent = 'Scanning Flights...';
 
+  const shouldVerify = Boolean(verifyCheckbox && verifyCheckbox.checked);
+
   try {
-    const res = await fetch('/api/scan', { method: 'POST' });
+    const res = await fetch(`/api/scan?verify=${shouldVerify}`, { method: 'POST' });
     if (!res.ok) {
       const err = await res.json();
       throw new Error(err.detail || 'Scan failed');
     }
 
     const result = await res.json();
-    showToast(`Scan complete: found ${result.deals_found || 0} deals across ${result.routes_scanned || 0} routes!`);
+    const verMsg = shouldVerify ? ' (with live verification)' : '';
+    showToast(`Scan complete${verMsg}: found ${result.deals_found || 0} deals across ${result.routes_scanned || 0} routes!`);
     await Promise.all([
       loadDeals(),
       loadRuns(),
       loadTargets(),
+      loadProviderStatus(),
     ]);
   } catch (err) {
     console.error(err);
@@ -468,3 +502,4 @@ async function triggerManualScan() {
     text.textContent = 'Scan Now';
   }
 }
+

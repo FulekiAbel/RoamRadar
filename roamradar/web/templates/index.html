@@ -43,10 +43,14 @@
           <i class="fa-solid fa-plane-departure"></i>
         </div>
         <div>
-          <div class="flex items-center space-x-2">
+          <div class="flex items-center space-x-2 flex-wrap gap-y-1">
             <h1 class="text-xl font-bold tracking-tight text-white">RoamRadar</h1>
             <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-cyan-950 text-cyan-400 border border-cyan-800/60">
               Origin: {{ origin }}
+            </span>
+            <span id="providerStatusPill" class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-slate-800 text-slate-400 border border-slate-700 flex items-center space-x-1" title="Loading provider status...">
+              <i class="fa-solid fa-spinner fa-spin text-[10px]"></i>
+              <span>Checking...</span>
             </span>
           </div>
           <p class="text-xs text-slate-400">Automated Round-Trip Deal Intelligence</p>
@@ -54,6 +58,10 @@
       </div>
 
       <div class="flex items-center space-x-3">
+        <label class="hidden md:inline-flex items-center space-x-2 text-xs text-slate-400 cursor-pointer select-none bg-slate-900/90 border border-slate-800 px-3 py-2 rounded-lg hover:border-slate-700 transition" title="Optionally queries Google Flights via SerpApi to verify candidate live fares">
+          <input type="checkbox" id="scanVerifyCheckbox" class="rounded bg-slate-800 border-slate-700 text-cyan-500 focus:ring-0">
+          <span class="text-slate-300">Verify live on Google Flights</span>
+        </label>
         <button id="scanBtn" onclick="triggerManualScan()" class="inline-flex items-center px-4 py-2 text-sm font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white shadow-md shadow-cyan-500/20 transition-all duration-200 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed">
           <span id="scanSpinner" class="hidden mr-2">
             <i class="fa-solid fa-circle-notch fa-spin"></i>
@@ -295,3 +303,4 @@
   <script src="/static/app.js"></script>
 </body>
 </html>
+

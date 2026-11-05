@@ -9,6 +9,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from roamradar.config import settings
 from roamradar.db.database import SessionLocal
 from roamradar.db.repository import (
     delete_target,
@@ -60,9 +61,26 @@ def target_to_dict(t) -> Dict[str, Any]:
 
 
 def deal_to_dict(d) -> Dict[str, Any]:
+    google_url = getattr(d, "google_flights_url", None)
+    if not google_url:
+        dep_str = (
+            d.departure_date.isoformat()
+            if hasattr(d.departure_date, "isoformat")
+            else str(d.departure_date)
+        )
+        ret_str = (
+            d.return_date.isoformat()
+            if hasattr(d.return_date, "isoformat")
+            else str(d.return_date)
+        )
+        google_url = (
+            f"https://www.google.com/travel/flights?q=Flights%20to%20{d.destination}"
+            f"%20from%20{d.origin}%20on%20{dep_str}%20through%20{ret_str}"
+        )
+
     return {
         "id": d.id,
-        "target_id": d.target_id,
+        "target_id": getattr(d, "target_id", None),
         "origin": d.origin,
         "destination": d.destination,
         "departure_date": d.departure_date.isoformat() if isinstance(d.departure_date, (date, datetime)) else str(d.departure_date),
@@ -73,6 +91,7 @@ def deal_to_dict(d) -> Dict[str, Any]:
         "price": d.price,
         "currency": d.currency,
         "booking_url": d.booking_url,
+        "google_flights_url": google_url,
         "is_verified": d.is_verified,
         "discovered_at": d.discovered_at.isoformat() if d.discovered_at else None,
     }
@@ -167,14 +186,36 @@ def list_runs(
     return [run_to_dict(r) for r in runs]
 
 
+@router.get("/api/status")
+def get_status() -> Dict[str, Any]:
+    """Return the provider mode status (live vs mock) and origin configuration."""
+    return {
+        "discovery_mode": "live" if bool(settings.TRAVELPAYOUTS_TOKEN) else "mock",
+        "verification_mode": "live" if bool(settings.SERPAPI_API_KEY) else "mock",
+        "origin": "BUD",
+    }
+
+
 @router.post("/api/scan")
-async def trigger_scan(request: Request) -> Dict[str, Any]:
+async def trigger_scan(
+    request: Request,
+    verify: bool = Query(False),
+) -> Dict[str, Any]:
     """Trigger an on-demand monitoring scan."""
     engine = getattr(request.app.state, "engine", None)
     if not engine:
         raise HTTPException(status_code=503, detail="MonitoringEngine is not initialized")
 
-    summary = await engine.run_scan(verify=False)
+    should_verify = verify
+    if not should_verify:
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and "verify" in body:
+                should_verify = bool(body["verify"])
+        except Exception:
+            pass
+
+    summary = await engine.run_scan(verify=should_verify)
 
     # Convert FlightDeal objects in summary to JSON-serializable dictionaries
     qualifying = [

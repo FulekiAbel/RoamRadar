@@ -120,27 +120,38 @@ def test_toggle_and_delete_target(client_with_test_db):
     assert res_del_404.status_code == 404
 
 
+def test_api_status(client_with_test_db):
+    response = client_with_test_db.get("/api/status")
+    assert response.status_code == 200
+    data = response.json()
+    assert "discovery_mode" in data
+    assert "verification_mode" in data
+    assert data["origin"] == "BUD"
+
+
 def test_deals_and_scan_flow(client_with_test_db):
     # Initial deals should be empty
     res_initial = client_with_test_db.get("/api/deals")
     assert res_initial.status_code == 200
     assert res_initial.json() == []
 
-    # Trigger scan
-    res_scan = client_with_test_db.post("/api/scan")
+    # Trigger scan with verify=True
+    res_scan = client_with_test_db.post("/api/scan?verify=true")
     assert res_scan.status_code == 200
     scan_data = res_scan.json()
     assert scan_data["status"] == "completed"
     assert scan_data["routes_scanned"] > 0
     assert scan_data["deals_found"] > 0
 
-    # Check deals are now populated
+    # Check deals are now populated and include google_flights_url
     res_deals = client_with_test_db.get("/api/deals")
     assert res_deals.status_code == 200
     deals = res_deals.json()
     assert len(deals) > 0
     assert "origin" in deals[0]
     assert "price" in deals[0]
+    assert "google_flights_url" in deals[0]
+    assert "google.com/travel/flights" in deals[0]["google_flights_url"]
 
     # Test filtering by destination
     res_filtered = client_with_test_db.get("/api/deals?destination=LON")

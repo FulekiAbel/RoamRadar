@@ -26,6 +26,16 @@ class FlightDeal(BaseModel):
         """Number of nights between departure and return."""
         return (self.return_date - self.departure_date).days
 
+    @computed_field
+    @property
+    def google_flights_url(self) -> str:
+        """Direct deep-link to Google Flights search for this specific round trip."""
+        return (
+            f"https://www.google.com/travel/flights?q=Flights%20to%20{self.destination}"
+            f"%20from%20{self.origin}%20on%20{self.departure_date.isoformat()}"
+            f"%20through%20{self.return_date.isoformat()}"
+        )
+
     @model_validator(mode="after")
     def validate_dates(self) -> "FlightDeal":
         if self.return_date < self.departure_date:
