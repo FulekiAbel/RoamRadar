@@ -156,3 +156,4 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
                 await client.aclose()
 
         return deals
+

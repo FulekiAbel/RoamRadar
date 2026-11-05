@@ -160,3 +160,4 @@ def test_search_target_matches():
         enabled=False,
     )
     assert disabled_target.matches(qualifying_deal) is False
+

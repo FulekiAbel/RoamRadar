@@ -123,3 +123,4 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                 await client.aclose()
 
         return deal
+

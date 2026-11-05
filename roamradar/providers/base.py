@@ -44,3 +44,4 @@ class FlightVerificationProvider(ABC):
             Updated FlightDeal with `is_verified` set and price/url adjusted if applicable.
         """
         pass
+

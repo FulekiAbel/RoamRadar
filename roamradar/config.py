@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     SERPAPI_API_KEY: Optional[str] = None
     TELEGRAM_BOT_TOKEN: Optional[str] = None
     TELEGRAM_CHAT_ID: Optional[str] = None
+    DATABASE_URL: str = "sqlite:///roamradar.db"
     ROAMRADAR_ENV: str = "development"
 
     model_config = SettingsConfigDict(
@@ -19,3 +20,4 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+

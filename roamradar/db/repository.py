@@ -1,0 +1,200 @@
+"""Repository layer for database operations on search targets, deals, alerts, and runs."""
+
+from datetime import datetime, timezone
+from typing import List, Optional
+from sqlalchemy.orm import Session
+
+from roamradar.core.models import FlightDeal, SearchTarget
+from roamradar.db.schema import (
+    AlertHistoryORM,
+    CheckRunORM,
+    DiscoveredDealORM,
+    SearchTargetORM,
+)
+
+
+def get_active_targets(db: Session) -> List[SearchTarget]:
+    """Retrieve all enabled search targets as domain models."""
+    records = (
+        db.query(SearchTargetORM)
+        .filter(SearchTargetORM.enabled.is_(True))
+        .order_by(SearchTargetORM.destination_code)
+        .all()
+    )
+    return [
+        SearchTarget(
+            destination_code=r.destination_code,
+            destination_name=r.destination_name,
+            max_price=r.max_price,
+            min_nights=r.min_nights,
+            max_nights=r.max_nights,
+            window_months=r.window_months,
+            enabled=r.enabled,
+        )
+        for r in records
+    ]
+
+
+def get_all_targets(db: Session) -> List[SearchTargetORM]:
+    """Retrieve all search target ORM records."""
+    return db.query(SearchTargetORM).order_by(SearchTargetORM.destination_code).all()
+
+
+def upsert_target(db: Session, target_data: dict) -> SearchTargetORM:
+    """Create or update a search target by destination_code."""
+    dest_code = target_data["destination_code"].strip().upper()
+    existing = (
+        db.query(SearchTargetORM)
+        .filter(SearchTargetORM.destination_code == dest_code)
+        .first()
+    )
+
+    if existing:
+        for key, val in target_data.items():
+            if hasattr(existing, key):
+                setattr(existing, key, val)
+        existing.destination_code = dest_code
+        existing.updated_at = datetime.now(timezone.utc)
+        target = existing
+    else:
+        target_dict = {**target_data, "destination_code": dest_code}
+        target = SearchTargetORM(**target_dict)
+        db.add(target)
+
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+def delete_target(db: Session, target_id: int) -> bool:
+    """Delete a search target by primary key ID."""
+    target = db.query(SearchTargetORM).filter(SearchTargetORM.id == target_id).first()
+    if target:
+        db.delete(target)
+        db.commit()
+        return True
+    return False
+
+
+def save_deal(
+    db: Session, deal: FlightDeal, target_id: Optional[int] = None
+) -> DiscoveredDealORM:
+    """Persist a discovered flight deal."""
+    deal_orm = DiscoveredDealORM(
+        target_id=target_id,
+        origin=deal.origin.upper(),
+        destination=deal.destination.upper(),
+        departure_date=deal.departure_date,
+        return_date=deal.return_date,
+        duration_nights=deal.duration_nights,
+        airline=deal.airline,
+        flight_number=deal.flight_number,
+        price=deal.price,
+        currency=deal.currency,
+        booking_url=deal.booking_url,
+        is_verified=deal.is_verified,
+        discovered_at=deal.discovered_at or datetime.now(timezone.utc),
+    )
+    db.add(deal_orm)
+    db.commit()
+    db.refresh(deal_orm)
+    return deal_orm
+
+
+def get_recent_deals(db: Session, limit: int = 50) -> List[DiscoveredDealORM]:
+    """Retrieve the most recently discovered flight deals."""
+    return (
+        db.query(DiscoveredDealORM)
+        .order_by(DiscoveredDealORM.discovered_at.desc(), DiscoveredDealORM.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+def compute_deal_fingerprint(deal: FlightDeal) -> str:
+    """Generate a unique fingerprint for a route on specific dates."""
+    return f"{deal.origin.upper()}-{deal.destination.upper()}:{deal.departure_date.isoformat()}:{deal.return_date.isoformat()}"
+
+
+def is_deal_alertable(db: Session, deal: FlightDeal) -> bool:
+    """Check if a deal has not been alerted yet or if its price dropped significantly (>= €2.00)."""
+    fingerprint = compute_deal_fingerprint(deal)
+    existing = (
+        db.query(AlertHistoryORM)
+        .filter(AlertHistoryORM.fingerprint == fingerprint)
+        .first()
+    )
+
+    if not existing:
+        return True
+
+    # Price dropped by at least €2.00 compared to last alert
+    if deal.price <= (existing.last_alerted_price - 2.0):
+        return True
+
+    return False
+
+
+def record_alert_sent(
+    db: Session, deal: FlightDeal, channel: str = "telegram"
+) -> AlertHistoryORM:
+    """Record or update alert history for a deal."""
+    fingerprint = compute_deal_fingerprint(deal)
+    existing = (
+        db.query(AlertHistoryORM)
+        .filter(AlertHistoryORM.fingerprint == fingerprint)
+        .first()
+    )
+
+    now = datetime.now(timezone.utc)
+    if existing:
+        existing.last_alerted_price = deal.price
+        existing.last_alerted_at = now
+        existing.channel = channel
+        alert = existing
+    else:
+        alert = AlertHistoryORM(
+            fingerprint=fingerprint,
+            last_alerted_price=deal.price,
+            last_alerted_at=now,
+            channel=channel,
+        )
+        db.add(alert)
+
+    db.commit()
+    db.refresh(alert)
+    return alert
+
+
+def start_check_run(db: Session) -> CheckRunORM:
+    """Log the start of a monitoring scan run."""
+    run = CheckRunORM(
+        started_at=datetime.now(timezone.utc),
+        status="running",
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+def finish_check_run(
+    db: Session,
+    run_id: int,
+    routes_scanned: int,
+    deals_found: int,
+    new_deals: int,
+    error: Optional[str] = None,
+) -> Optional[CheckRunORM]:
+    """Finalize a monitoring run with metrics and status."""
+    run = db.query(CheckRunORM).filter(CheckRunORM.id == run_id).first()
+    if run:
+        run.completed_at = datetime.now(timezone.utc)
+        run.routes_scanned = routes_scanned
+        run.deals_found = deals_found
+        run.new_qualifying_deals = new_deals
+        run.status = "failed" if error else "completed"
+        run.error_message = error
+        db.commit()
+        db.refresh(run)
+    return run

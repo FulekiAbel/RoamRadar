@@ -115,3 +115,4 @@ class MockFlightProvider(FlightDiscoveryProvider, FlightVerificationProvider):
             is_verified=True,
             discovered_at=deal.discovered_at,
         )
+

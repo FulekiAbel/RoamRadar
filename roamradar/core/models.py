@@ -65,3 +65,4 @@ class SearchTarget(BaseModel):
         if deal.price > self.max_price:
             return False
         return True
+
