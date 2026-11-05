@@ -131,3 +131,4 @@ def test_monitoring_engine_error_handling(engine_setup):
             assert "Upstream API is unreachable" in check_run.error_message
 
     asyncio.run(_run())
+

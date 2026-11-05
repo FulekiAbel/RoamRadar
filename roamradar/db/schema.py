@@ -98,3 +98,4 @@ class CheckRunORM(Base):
     new_qualifying_deals: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="running", nullable=False)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+

@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full bg-slate-950 text-slate-100">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RoamRadar — Flight Deal Tracker</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- FontAwesome Icons CDN -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#ecfeff',
+              400: '#22d3ee',
+              500: '#06b6d4',
+              600: '#0891b2',
+            }
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    /* Custom scrollbar for tables & cards */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #475569; }
+  </style>
+</head>
+<body class="min-h-full flex flex-col font-sans antialiased bg-slate-950 text-slate-100">
+
+  <!-- Top Navigation & Header -->
+  <header class="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-40">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5 flex items-center justify-between">
+      <div class="flex items-center space-x-3">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20 text-white font-black text-xl">
+          <i class="fa-solid fa-plane-departure"></i>
+        </div>
+        <div>
+          <div class="flex items-center space-x-2">
+            <h1 class="text-xl font-bold tracking-tight text-white">RoamRadar</h1>
+            <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-cyan-950 text-cyan-400 border border-cyan-800/60">
+              Origin: {{ origin }}
+            </span>
+          </div>
+          <p class="text-xs text-slate-400">Automated Round-Trip Deal Intelligence</p>
+        </div>
+      </div>
+
+      <div class="flex items-center space-x-3">
+        <button id="scanBtn" onclick="triggerManualScan()" class="inline-flex items-center px-4 py-2 text-sm font-semibold rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white shadow-md shadow-cyan-500/20 transition-all duration-200 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed">
+          <span id="scanSpinner" class="hidden mr-2">
+            <i class="fa-solid fa-circle-notch fa-spin"></i>
+          </span>
+          <i id="scanIcon" class="fa-solid fa-bolt mr-2 text-yellow-300"></i>
+          <span id="scanBtnText">Scan Now</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Container -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+
+    <!-- Toast Notification Container -->
+    <div id="toast" class="fixed bottom-6 right-6 z-50 transform transition-all duration-300 translate-y-20 opacity-0 pointer-events-none">
+      <div id="toastContent" class="px-4 py-3 rounded-xl border shadow-xl flex items-center space-x-3 bg-slate-900 border-slate-700 text-slate-100 text-sm">
+        <i id="toastIcon" class="fa-solid fa-circle-check text-cyan-400"></i>
+        <span id="toastMsg">Notification message</span>
+      </div>
+    </div>
+
+    <!-- Metrics Summary Bar -->
+    <section class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div class="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-4 flex items-center justify-between shadow-sm">
+        <div>
+          <p class="text-xs font-medium text-slate-400 uppercase tracking-wider">Active Targets</p>
+          <p id="metricTargets" class="text-2xl font-bold text-white mt-1">4</p>
+        </div>
+        <div class="w-10 h-10 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 text-lg">
+          <i class="fa-solid fa-crosshairs"></i>
+        </div>
+      </div>
+
+      <div class="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-4 flex items-center justify-between shadow-sm">
+        <div>
+          <p class="text-xs font-medium text-slate-400 uppercase tracking-wider">Deals Found</p>
+          <p id="metricDeals" class="text-2xl font-bold text-white mt-1">0</p>
+        </div>
+        <div class="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400 text-lg">
+          <i class="fa-solid fa-ticket"></i>
+        </div>
+      </div>
+
+      <div class="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-4 flex items-center justify-between shadow-sm">
+        <div>
+          <p class="text-xs font-medium text-slate-400 uppercase tracking-wider">Cheapest Deal</p>
+          <p id="metricCheapest" class="text-2xl font-bold text-emerald-400 mt-1">—</p>
+        </div>
+        <div class="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 text-lg">
+          <i class="fa-solid fa-tag"></i>
+        </div>
+      </div>
+
+      <div class="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-4 flex items-center justify-between shadow-sm">
+        <div>
+          <p class="text-xs font-medium text-slate-400 uppercase tracking-wider">Last Scan</p>
+          <p id="metricLastScan" class="text-sm font-semibold text-slate-300 mt-2 truncate">Never</p>
+        </div>
+        <div class="w-10 h-10 rounded-xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center text-purple-400 text-lg">
+          <i class="fa-solid fa-clock-rotate-left"></i>
+        </div>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <div class="border-b border-slate-800">
+      <nav class="flex space-x-6 text-sm font-medium" aria-label="Tabs">
+        <button onclick="switchTab('deals')" id="tabDeals" class="pb-3 border-b-2 border-cyan-400 text-cyan-400 flex items-center space-x-2 font-semibold">
+          <i class="fa-solid fa-plane"></i>
+          <span>Discovered Deals</span>
+          <span id="tabDealsBadge" class="ml-1.5 px-2 py-0.5 text-xs rounded-full bg-slate-800 text-slate-300">0</span>
+        </button>
+        <button onclick="switchTab('targets')" id="tabTargets" class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
+          <i class="fa-solid fa-bullseye"></i>
+          <span>Destinations & Limits</span>
+        </button>
+        <button onclick="switchTab('runs')" id="tabRuns" class="pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
+          <i class="fa-solid fa-list-check"></i>
+          <span>Scan History</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- TAB 1: Discovered Deals Feed -->
+    <section id="panelDeals" class="space-y-4">
+      <!-- Filter Bar -->
+      <div class="flex flex-wrap items-center justify-between gap-3 bg-slate-900/40 p-3 rounded-xl border border-slate-800">
+        <div class="flex items-center space-x-3 flex-wrap gap-y-2">
+          <div class="flex items-center space-x-2">
+            <label class="text-xs text-slate-400 font-medium">Destination:</label>
+            <select id="filterDestination" onchange="loadDeals()" class="bg-slate-800 border border-slate-700 text-xs rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500">
+              <option value="">All Destinations</option>
+            </select>
+          </div>
+
+          <div class="flex items-center space-x-2">
+            <label class="text-xs text-slate-400 font-medium">Sort by:</label>
+            <select id="sortOption" onchange="renderDeals()" class="bg-slate-800 border border-slate-700 text-xs rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-cyan-500">
+              <option value="price_asc">Price: Low to High</option>
+              <option value="date_asc">Departure Date: Earliest</option>
+              <option value="duration_asc">Duration: Shortest</option>
+            </select>
+          </div>
+
+          <label class="inline-flex items-center space-x-2 text-xs text-slate-300 cursor-pointer select-none">
+            <input type="checkbox" id="filterVerifiedOnly" onchange="loadDeals()" class="rounded bg-slate-800 border-slate-700 text-cyan-500 focus:ring-0">
+            <span>Verified only</span>
+          </label>
+        </div>
+
+        <button onclick="loadDeals()" class="text-xs text-slate-400 hover:text-slate-200 flex items-center space-x-1.5 transition">
+          <i class="fa-solid fa-arrows-rotate"></i>
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      <!-- Deals Grid / Cards -->
+      <div id="dealsContainer" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <!-- Rendered dynamically by app.js -->
+        <div class="col-span-full py-16 text-center text-slate-500">
+          <i class="fa-solid fa-spinner fa-spin text-2xl text-cyan-500 mb-2"></i>
+          <p>Loading flight deals...</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Destinations & Price Thresholds -->
+    <section id="panelTargets" class="hidden space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-lg font-bold text-white">Monitored Flight Destinations</h2>
+          <p class="text-xs text-slate-400">Configure target airports, max prices in EUR, and duration windows from {{ origin }}.</p>
+        </div>
+        <button onclick="openTargetModal()" class="inline-flex items-center px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white shadow-sm transition">
+          <i class="fa-solid fa-plus mr-1.5"></i>
+          Add Destination
+        </button>
+      </div>
+
+      <div id="targetsContainer" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <!-- Target cards populated by app.js -->
+      </div>
+    </section>
+
+    <!-- TAB 3: Scan History -->
+    <section id="panelRuns" class="hidden space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-lg font-bold text-white">Monitoring Scan Audit Log</h2>
+          <p class="text-xs text-slate-400">Past automated and manual flight discovery sweeps.</p>
+        </div>
+        <button onclick="loadRuns()" class="text-xs text-slate-400 hover:text-slate-200 flex items-center space-x-1.5 transition">
+          <i class="fa-solid fa-arrows-rotate"></i>
+          <span>Refresh Runs</span>
+        </button>
+      </div>
+
+      <div class="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+        <div class="overflow-x-auto">
+          <table class="min-w-full divide-y divide-slate-800 text-sm">
+            <thead class="bg-slate-950/60 text-slate-400 text-xs uppercase font-semibold">
+              <tr>
+                <th class="px-4 py-3 text-left">Run ID</th>
+                <th class="px-4 py-3 text-left">Timestamp</th>
+                <th class="px-4 py-3 text-center">Status</th>
+                <th class="px-4 py-3 text-right">Routes Scanned</th>
+                <th class="px-4 py-3 text-right">Deals Found</th>
+                <th class="px-4 py-3 text-right">New Qualifying</th>
+                <th class="px-4 py-3 text-left">Notes</th>
+              </tr>
+            </thead>
+            <tbody id="runsTableBody" class="divide-y divide-slate-800/60 text-slate-300">
+              <!-- Populated by app.js -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Destination Modal (Add / Edit) -->
+  <div id="targetModal" class="fixed inset-0 z-50 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-2xl">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <h3 id="modalTitle" class="text-base font-bold text-white">Add Target Destination</h3>
+        <button onclick="closeTargetModal()" class="text-slate-400 hover:text-white">
+          <i class="fa-solid fa-xmark text-lg"></i>
+        </button>
+      </div>
+
+      <form id="targetForm" onsubmit="handleTargetFormSubmit(event)" class="space-y-3.5 text-xs">
+        <div>
+          <label class="block font-medium text-slate-300 mb-1">Destination Code (IATA)</label>
+          <input type="text" id="targetCode" required maxlength="10" placeholder="e.g. LON, FCO, PAR, BRU" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white uppercase focus:outline-none focus:border-cyan-500">
+        </div>
+
+        <div>
+          <label class="block font-medium text-slate-300 mb-1">City / Airport Name</label>
+          <input type="text" id="targetName" required maxlength="100" placeholder="e.g. Rome, Italy" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500">
+        </div>
+
+        <div>
+          <label class="block font-medium text-slate-300 mb-1">Max Deal Price (€ EUR)</label>
+          <input type="number" id="targetMaxPrice" required min="1" step="0.5" placeholder="70" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500">
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium text-slate-300 mb-1">Min Nights Stay</label>
+            <input type="number" id="targetMinNights" required min="1" max="30" value="2" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500">
+          </div>
+          <div>
+            <label class="block font-medium text-slate-300 mb-1">Max Nights Stay</label>
+            <input type="number" id="targetMaxNights" required min="1" max="30" value="7" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500">
+          </div>
+        </div>
+
+        <div>
+          <label class="block font-medium text-slate-300 mb-1">Window Horizon (Months)</label>
+          <input type="number" id="targetWindowMonths" required min="1" max="12" value="6" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500">
+        </div>
+
+        <div class="flex items-center space-x-2 pt-1">
+          <input type="checkbox" id="targetEnabled" checked class="rounded bg-slate-800 border-slate-700 text-cyan-500 focus:ring-0">
+          <label for="targetEnabled" class="text-slate-300">Enabled for automatic monitoring</label>
+        </div>
+
+        <div class="flex items-center justify-end space-x-2 pt-4 border-t border-slate-800">
+          <button type="button" onclick="closeTargetModal()" class="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition">Cancel</button>
+          <button type="submit" class="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 font-semibold text-white transition">Save Destination</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Vanilla JavaScript Controller -->
+  <script src="/static/app.js"></script>
+</body>
+</html>

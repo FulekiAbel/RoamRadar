@@ -66,6 +66,18 @@ def upsert_target(db: Session, target_data: dict) -> SearchTargetORM:
     return target
 
 
+def toggle_target_enabled(db: Session, target_id: int) -> Optional[SearchTargetORM]:
+    """Toggle the enabled status of a search target."""
+    target = db.query(SearchTargetORM).filter(SearchTargetORM.id == target_id).first()
+    if target:
+        target.enabled = not target.enabled
+        target.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(target)
+        return target
+    return None
+
+
 def delete_target(db: Session, target_id: int) -> bool:
     """Delete a search target by primary key ID."""
     target = db.query(SearchTargetORM).filter(SearchTargetORM.id == target_id).first()
@@ -106,6 +118,26 @@ def get_recent_deals(db: Session, limit: int = 50) -> List[DiscoveredDealORM]:
     return (
         db.query(DiscoveredDealORM)
         .order_by(DiscoveredDealORM.discovered_at.desc(), DiscoveredDealORM.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+def get_deals(
+    db: Session,
+    destination: Optional[str] = None,
+    verified_only: bool = False,
+    limit: int = 50,
+) -> List[DiscoveredDealORM]:
+    """Query discovered deals with optional destination and verification filters."""
+    query = db.query(DiscoveredDealORM)
+    if destination:
+        query = query.filter(DiscoveredDealORM.destination == destination.strip().upper())
+    if verified_only:
+        query = query.filter(DiscoveredDealORM.is_verified.is_(True))
+
+    return (
+        query.order_by(DiscoveredDealORM.discovered_at.desc(), DiscoveredDealORM.id.desc())
         .limit(limit)
         .all()
     )
@@ -198,3 +230,13 @@ def finish_check_run(
         db.commit()
         db.refresh(run)
     return run
+
+
+def get_recent_runs(db: Session, limit: int = 20) -> List[CheckRunORM]:
+    """Retrieve recent monitoring check runs."""
+    return (
+        db.query(CheckRunORM)
+        .order_by(CheckRunORM.started_at.desc(), CheckRunORM.id.desc())
+        .limit(limit)
+        .all()
+    )

@@ -137,3 +137,4 @@ class MonitoringEngine:
                     "new_qualifying_deals": [],
                     "all_deals": all_deals,
                 }
+

@@ -88,3 +88,4 @@ def get_db(session_factory=None) -> Generator[Session, None, None]:
         raise
     finally:
         db.close()
+

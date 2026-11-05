@@ -170,3 +170,4 @@ def test_check_run_lifecycle(memory_db):
     assert finished.deals_found == 12
     assert finished.new_qualifying_deals == 3
     assert finished.completed_at is not None
+
