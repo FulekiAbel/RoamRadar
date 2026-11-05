@@ -223,30 +223,55 @@ async def verify_deal_endpoint(
     )
 
     try:
+        old_price = float(deal_orm.price)
         verified_deal = await verification_provider.verify_deal(flight_deal)
         if verified_deal.is_verified:
-            deal_orm.price = verified_deal.price
+            live_price = float(verified_deal.price)
+            is_within_tolerance = live_price <= (old_price * 1.15)
+
+            deal_orm.price = live_price
             deal_orm.airline = verified_deal.airline
             deal_orm.flight_number = verified_deal.flight_number
             if verified_deal.booking_url:
                 deal_orm.booking_url = verified_deal.booking_url
-            deal_orm.is_verified = True
+
+            if is_within_tolerance:
+                deal_orm.is_verified = True
+                status_label = "verified"
+                message = f"Verified Live on Google Flights: €{live_price:.2f}"
+            else:
+                deal_orm.is_verified = False
+                status_label = "price_increased"
+                message = f"Price jumped to €{live_price:.2f} (was €{old_price:.2f}). No longer a qualifying deal."
+
             db.commit()
             db.refresh(deal_orm)
+
+            deal_dict = deal_to_dict(deal_orm)
+            deal_dict["old_price"] = old_price
+            deal_dict["status_label"] = status_label
+
             return {
-                "verified": True,
-                "message": f"Verified live on Google Flights: €{deal_orm.price:.2f}",
-                "deal": deal_to_dict(deal_orm),
+                "verified": is_within_tolerance,
+                "status_label": status_label,
+                "old_price": old_price,
+                "live_price": live_price,
+                "message": message,
+                "deal": deal_dict,
             }
         else:
             return {
                 "verified": False,
+                "status_label": "unverified",
+                "old_price": old_price,
+                "live_price": old_price,
                 "message": "Could not confirm live price via Google Flights.",
                 "deal": deal_to_dict(deal_orm),
             }
     except Exception as exc:
         return {
             "verified": False,
+            "status_label": "error",
             "message": f"Verification error: {str(exc)}",
             "deal": deal_to_dict(deal_orm),
         }

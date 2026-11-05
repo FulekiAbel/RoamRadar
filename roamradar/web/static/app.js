@@ -198,14 +198,24 @@ async function verifySingleDeal(dealId) {
     }
 
     const result = await res.json();
-    if (result.verified && result.deal) {
-      showToast(result.message || 'Deal verified live on Google Flights!');
+    if (result.deal) {
       const idx = allDeals.findIndex(d => d.id === dealId);
       if (idx !== -1) {
-        allDeals[idx] = result.deal;
+        const updatedDeal = { ...result.deal };
+        if (result.status_label) updatedDeal.status_label = result.status_label;
+        if (result.old_price) updatedDeal.old_price = result.old_price;
+        allDeals[idx] = updatedDeal;
       }
       renderDeals();
       updateDealsMetrics();
+
+      if (result.verified) {
+        showToast(result.message || 'Deal verified live on Google Flights!');
+      } else if (result.status_label === 'price_increased') {
+        showToast(result.message, true);
+      } else {
+        showToast(result.message || 'Could not verify deal live', true);
+      }
     } else {
       showToast(result.message || 'Could not verify deal live', true);
       if (btn) {
@@ -225,18 +235,47 @@ async function verifySingleDeal(dealId) {
 
 function renderDealCard(deal) {
   const isVerified = deal.is_verified;
-  const badgeHtml = isVerified
-    ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60 shadow-sm">
-         <i class="fa-solid fa-circle-check mr-1 text-emerald-400"></i> Verified Live
-       </span>`
-    : `<div class="inline-flex items-center space-x-1.5">
-         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-300 border border-slate-700/80">
-           <i class="fa-solid fa-bolt mr-1 text-cyan-400"></i> Deal Found
-         </span>
-         <button onclick="verifySingleDeal(${deal.id})" id="verifyBtn-${deal.id}" class="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 underline transition cursor-pointer" title="Verify exact fares on Google Flights">
-           Check Live
-         </button>
-       </div>`;
+  const isPriceIncreased = deal.status_label === 'price_increased' || (deal.old_price && deal.price > deal.old_price * 1.15);
+
+  let badgeHtml = '';
+  let priceHtml = '';
+
+  if (isPriceIncreased) {
+    const oldPriceFormatted = deal.old_price ? deal.old_price.toFixed(2) : deal.price.toFixed(2);
+    priceHtml = `
+      <div class="flex items-baseline justify-end">
+        <span class="line-through text-slate-500 text-xs mr-1.5 font-medium">€${oldPriceFormatted}</span>
+        <span class="text-rose-400 font-black text-xl">€${deal.price.toFixed(2)}</span>
+      </div>
+    `;
+    badgeHtml = `
+      <div class="flex flex-col items-end space-y-0.5">
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-950/80 text-rose-300 border border-rose-800/80 shadow-sm">
+          <i class="fa-solid fa-arrow-trend-up mr-1 text-rose-400"></i> Price Jumped
+        </span>
+        <span class="text-[10px] text-slate-500 italic">Expired Deal</span>
+      </div>
+    `;
+  } else if (isVerified) {
+    priceHtml = `<span class="text-xl font-black text-emerald-400">€${deal.price.toFixed(2)}</span>`;
+    badgeHtml = `
+      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60 shadow-sm">
+        <i class="fa-solid fa-circle-check mr-1 text-emerald-400"></i> Verified Live
+      </span>
+    `;
+  } else {
+    priceHtml = `<span class="text-xl font-black text-slate-200">€${deal.price.toFixed(2)}</span>`;
+    badgeHtml = `
+      <div class="inline-flex items-center space-x-1.5">
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-300 border border-slate-700/80">
+          <i class="fa-solid fa-bolt mr-1 text-cyan-400"></i> Deal Found
+        </span>
+        <button onclick="verifySingleDeal(${deal.id})" id="verifyBtn-${deal.id}" class="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 underline transition cursor-pointer" title="Verify exact fares on Google Flights">
+          Check Live
+        </button>
+      </div>
+    `;
+  }
 
   const googleFlightsBtn = `
     <a href="${deal.google_flights_url || '#'}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 font-semibold text-xs border border-blue-500/30 transition flex items-center justify-center space-x-1.5" title="Search exact dates on Google Flights">
@@ -254,7 +293,7 @@ function renderDealCard(deal) {
     : '';
 
   return `
-    <div class="bg-slate-900 border border-slate-800 hover:border-slate-700/80 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col justify-between space-y-3.5">
+    <div class="bg-slate-900 border ${isPriceIncreased ? 'border-rose-950/60 opacity-80' : 'border-slate-800 hover:border-slate-700/80'} rounded-2xl p-4 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col justify-between space-y-3.5">
       <div class="flex items-start justify-between">
         <div>
           <div class="flex items-center space-x-2">
@@ -265,7 +304,7 @@ function renderDealCard(deal) {
           <p class="text-xs text-slate-400 mt-0.5">${deal.airline} ${deal.flight_number ? `(${deal.flight_number})` : ''}</p>
         </div>
         <div class="text-right">
-          <span class="text-xl font-black text-emerald-400">€${deal.price.toFixed(2)}</span>
+          ${priceHtml}
           <div class="mt-1">${badgeHtml}</div>
         </div>
       </div>

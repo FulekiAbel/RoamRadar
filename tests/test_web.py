@@ -173,7 +173,35 @@ def test_deals_and_scan_flow(client_with_test_db):
     verify_data = res_verify.json()
     assert "verified" in verify_data
     assert "deal" in verify_data
+    assert "status_label" in verify_data
+    assert "old_price" in verify_data
+    assert "live_price" in verify_data
 
     # Test verifying non-existent deal returns 404
     res_verify_404 = client_with_test_db.post("/api/deals/999999/verify")
     assert res_verify_404.status_code == 404
+
+
+def test_verify_deal_tolerance_price_jump(client_with_test_db):
+    from roamradar.providers.base import FlightVerificationProvider
+
+    class PriceJumpVerificationProvider(FlightVerificationProvider):
+        async def verify_deal(self, deal):
+            return deal.model_copy(update={"price": deal.price * 1.5, "is_verified": True})
+
+    # Trigger initial scan to ensure deals exist
+    client_with_test_db.post("/api/scan")
+    deals = client_with_test_db.get("/api/deals").json()
+    assert len(deals) > 0
+    deal_id = deals[0]["id"]
+    old_p = deals[0]["price"]
+
+    client_with_test_db.app.state.engine.verification_provider = PriceJumpVerificationProvider()
+
+    res = client_with_test_db.post(f"/api/deals/{deal_id}/verify")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["verified"] is False
+    assert data["status_label"] == "price_increased"
+    assert data["live_price"] == old_p * 1.5
+    assert "jumped" in data["message"].lower()
