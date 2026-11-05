@@ -115,12 +115,11 @@ function onDestinationSelectChange() {
 }
 
 async function loadDeals() {
-  const destFilter = document.getElementById('filterDestination').value;
-  const verifiedOnly = document.getElementById('filterVerifiedOnly').checked;
+  const destSelect = document.getElementById('filterDestination');
+  const destFilter = destSelect ? destSelect.value : '';
 
   let url = `/api/deals?limit=500`;
   if (destFilter) url += `&destination=${encodeURIComponent(destFilter)}`;
-  if (verifiedOnly) url += `&verified_only=true`;
 
   try {
     const res = await fetch(url);
@@ -184,15 +183,60 @@ function renderQuickFilterPills() {
   pillsContainer.innerHTML = html;
 }
 
+async function verifySingleDeal(dealId) {
+  const btn = document.getElementById(`verifyBtn-${dealId}`);
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin text-[10px]"></i> Checking...';
+  }
+
+  try {
+    const res = await fetch(`/api/deals/${dealId}/verify`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Verification request failed');
+    }
+
+    const result = await res.json();
+    if (result.verified && result.deal) {
+      showToast(result.message || 'Deal verified live on Google Flights!');
+      const idx = allDeals.findIndex(d => d.id === dealId);
+      if (idx !== -1) {
+        allDeals[idx] = result.deal;
+      }
+      renderDeals();
+      updateDealsMetrics();
+    } else {
+      showToast(result.message || 'Could not verify deal live', true);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Check Live';
+      }
+    }
+  } catch (err) {
+    console.error(err);
+    showToast(err.message || 'Verification error', true);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Check Live';
+    }
+  }
+}
+
 function renderDealCard(deal) {
   const isVerified = deal.is_verified;
   const badgeHtml = isVerified
-    ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60">
-         <i class="fa-solid fa-circle-check mr-1"></i> Verified
+    ? `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60 shadow-sm">
+         <i class="fa-solid fa-circle-check mr-1 text-emerald-400"></i> Verified Live
        </span>`
-    : `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950 text-amber-400 border border-amber-800/60">
-         <i class="fa-regular fa-clock mr-1"></i> Candidate
-       </span>`;
+    : `<div class="inline-flex items-center space-x-1.5">
+         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-300 border border-slate-700/80">
+           <i class="fa-solid fa-bolt mr-1 text-cyan-400"></i> Deal Found
+         </span>
+         <button onclick="verifySingleDeal(${deal.id})" id="verifyBtn-${deal.id}" class="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 underline transition cursor-pointer" title="Verify exact fares on Google Flights">
+           Check Live
+         </button>
+       </div>`;
 
   const googleFlightsBtn = `
     <a href="${deal.google_flights_url || '#'}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 font-semibold text-xs border border-blue-500/30 transition flex items-center justify-center space-x-1.5" title="Search exact dates on Google Flights">

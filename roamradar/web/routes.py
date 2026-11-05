@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from roamradar.config import settings
+from roamradar.core.models import FlightDeal
 from roamradar.db.database import SessionLocal
 from roamradar.db.repository import (
     delete_target,
@@ -19,6 +20,8 @@ from roamradar.db.repository import (
     toggle_target_enabled,
     upsert_target,
 )
+from roamradar.db.schema import DiscoveredDealORM
+from roamradar.providers.serpapi import SerpApiGoogleFlightsProvider
 
 router = APIRouter()
 
@@ -174,6 +177,79 @@ def list_deals(
         limit=limit,
     )
     return [deal_to_dict(d) for d in deals]
+
+
+@router.post("/api/deals/{deal_id}/verify")
+async def verify_deal_endpoint(
+    deal_id: int,
+    request: Request,
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Verify live price and availability for an individual flight deal."""
+    deal_orm = db.query(DiscoveredDealORM).filter(DiscoveredDealORM.id == deal_id).first()
+    if not deal_orm:
+        raise HTTPException(status_code=404, detail="Deal not found")
+
+    engine = getattr(request.app.state, "engine", None)
+    verification_provider = getattr(engine, "verification_provider", None) if engine else None
+
+    if not verification_provider:
+        return {
+            "verified": False,
+            "message": "No verification provider available.",
+            "deal": deal_to_dict(deal_orm),
+        }
+
+    # Check if SerpApi provider is active without an API key
+    if isinstance(verification_provider, SerpApiGoogleFlightsProvider) and not verification_provider.api_key:
+        return {
+            "verified": False,
+            "message": "No SerpApi key configured in .env. Click 'Google Flights' to view live price in browser.",
+            "deal": deal_to_dict(deal_orm),
+        }
+
+    flight_deal = FlightDeal(
+        origin=deal_orm.origin,
+        destination=deal_orm.destination,
+        departure_date=deal_orm.departure_date,
+        return_date=deal_orm.return_date,
+        airline=deal_orm.airline,
+        flight_number=deal_orm.flight_number,
+        price=deal_orm.price,
+        currency=deal_orm.currency,
+        booking_url=deal_orm.booking_url,
+        is_verified=deal_orm.is_verified,
+        discovered_at=deal_orm.discovered_at,
+    )
+
+    try:
+        verified_deal = await verification_provider.verify_deal(flight_deal)
+        if verified_deal.is_verified:
+            deal_orm.price = verified_deal.price
+            deal_orm.airline = verified_deal.airline
+            deal_orm.flight_number = verified_deal.flight_number
+            if verified_deal.booking_url:
+                deal_orm.booking_url = verified_deal.booking_url
+            deal_orm.is_verified = True
+            db.commit()
+            db.refresh(deal_orm)
+            return {
+                "verified": True,
+                "message": f"Verified live on Google Flights: €{deal_orm.price:.2f}",
+                "deal": deal_to_dict(deal_orm),
+            }
+        else:
+            return {
+                "verified": False,
+                "message": "Could not confirm live price via Google Flights.",
+                "deal": deal_to_dict(deal_orm),
+            }
+    except Exception as exc:
+        return {
+            "verified": False,
+            "message": f"Verification error: {str(exc)}",
+            "deal": deal_to_dict(deal_orm),
+        }
 
 
 @router.get("/api/runs")

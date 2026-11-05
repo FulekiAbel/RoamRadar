@@ -165,3 +165,15 @@ def test_deals_and_scan_flow(client_with_test_db):
     runs = res_runs.json()
     assert len(runs) >= 1
     assert runs[0]["status"] == "completed"
+
+    # Test single deal on-demand verification
+    first_deal_id = deals[0]["id"]
+    res_verify = client_with_test_db.post(f"/api/deals/{first_deal_id}/verify")
+    assert res_verify.status_code == 200
+    verify_data = res_verify.json()
+    assert "verified" in verify_data
+    assert "deal" in verify_data
+
+    # Test verifying non-existent deal returns 404
+    res_verify_404 = client_with_test_db.post("/api/deals/999999/verify")
+    assert res_verify_404.status_code == 404
