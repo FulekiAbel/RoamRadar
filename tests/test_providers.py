@@ -240,6 +240,7 @@ def test_serpapi_request_and_verification():
         req = recorded_requests[0]
         assert req.url.path == "/search.json"
         assert "engine=google_flights" in str(req.url)
+        assert "type=1" in str(req.url)
         assert "departure_id=BUD" in str(req.url)
         assert "arrival_id=LON" in str(req.url)
         assert "outbound_date=2026-12-05" in str(req.url)

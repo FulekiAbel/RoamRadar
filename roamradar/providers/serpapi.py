@@ -45,7 +45,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
             "arrival_id": deal.destination.upper(),
             "outbound_date": deal.departure_date.isoformat(),
             "return_date": deal.return_date.isoformat(),
-            "type": "2",  # Round trip
+            "type": "1",  # 1 = Round trip
             "currency": deal.currency.upper(),
             "api_key": self.api_key,
         }
