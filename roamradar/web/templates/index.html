@@ -278,7 +278,18 @@
           </div>
         </div>
 
-        <div class="flex items-center justify-between gap-3 pt-1">
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label for="targetDateFrom" class="block font-medium text-slate-400 mb-1">From date <span class="text-slate-600">(optional)</span></label>
+            <input type="date" id="targetDateFrom" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-cyan-500">
+          </div>
+          <div>
+            <label for="targetDateTo" class="block font-medium text-slate-400 mb-1">To date <span class="text-slate-600">(optional)</span></label>
+            <input type="date" id="targetDateTo" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-cyan-500">
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between flex-wrap gap-2 pt-1">
           <div class="flex items-center space-x-2">
             <label class="text-slate-400">Horizon:</label>
             <select id="targetWindowMonths" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white focus:outline-none">
@@ -288,10 +299,16 @@
               <option value="12">12 months</option>
             </select>
           </div>
-          <label class="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
-            <input type="checkbox" id="targetDirectOnly" checked class="rounded bg-slate-800 border-slate-700 text-cyan-500 focus:ring-0">
-            <span>Direct only</span>
-          </label>
+          <div class="flex items-center space-x-3">
+            <label class="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="targetWeekendsOnly" class="rounded bg-slate-800 border-slate-700 text-purple-400 focus:ring-0">
+              <span>Weekends</span>
+            </label>
+            <label class="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="targetDirectOnly" checked class="rounded bg-slate-800 border-slate-700 text-cyan-500 focus:ring-0">
+              <span>Direct only</span>
+            </label>
+          </div>
           <input type="checkbox" id="targetEnabled" checked class="hidden">
         </div>
 
@@ -397,8 +414,19 @@
           </div>
         </div>
 
-        <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+        <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2.5">
           <div class="flex items-center justify-between">
+            <span class="font-medium text-slate-200 flex items-center space-x-1.5">
+              <i class="fa-regular fa-bell text-cyan-400"></i>
+              <span>Browser Notifications</span>
+            </span>
+            <button type="button" id="desktopNotifyToggleBtn" onclick="toggleDesktopNotifications()" class="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium transition">
+              Enable
+            </button>
+          </div>
+          <p id="desktopNotifyHint" class="text-[11px] text-slate-500">Get a desktop notification when an auto-scan finds a new deal or price drop.</p>
+
+          <div class="border-t border-slate-800/80 pt-2.5 flex items-center justify-between">
             <span class="font-medium text-slate-200 flex items-center space-x-1.5">
               <i class="fa-brands fa-telegram text-sky-400"></i>
               <span>Telegram Alerts</span>

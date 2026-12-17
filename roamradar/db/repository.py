@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from roamradar.core.airports import airport_matches_target, is_country_target
-from roamradar.core.models import FlightDeal, SearchTarget
+from roamradar.core.models import FlightDeal, SearchTarget, is_weekend_trip
 from roamradar.db.schema import (
     AlertHistoryORM,
     AppSettingORM,
@@ -49,6 +49,9 @@ def get_active_targets(db: Session) -> List[SearchTarget]:
             min_nights=r.min_nights,
             max_nights=r.max_nights,
             window_months=r.window_months,
+            date_from=getattr(r, "date_from", None),
+            date_to=getattr(r, "date_to", None),
+            weekends_only=bool(getattr(r, "weekends_only", False)),
             direct_only=bool(getattr(r, "direct_only", True)),
             enabled=r.enabled,
         )
@@ -74,6 +77,9 @@ def get_active_target_records(db: Session) -> List[Tuple[int, SearchTarget]]:
                 min_nights=r.min_nights,
                 max_nights=r.max_nights,
                 window_months=r.window_months,
+                date_from=getattr(r, "date_from", None),
+                date_to=getattr(r, "date_to", None),
+                weekends_only=bool(getattr(r, "weekends_only", False)),
                 direct_only=bool(getattr(r, "direct_only", True)),
                 enabled=r.enabled,
             ),
@@ -382,10 +388,13 @@ def save_deal(
     return deal_orm
 
 
-def prune_expired_deals(db: Session, today: Optional[date] = None) -> int:
-    """Mark deals whose departure date is in the past or stale legacy unverified rows as expired."""
+def prune_expired_deals(
+    db: Session, today: Optional[date] = None, hard_delete_days: int = 14
+) -> int:
+    """Mark past-departure deals expired and hard-delete old expired / legacy stale rows."""
     cutoff = today or date.today()
     stale_dt = datetime.now(timezone.utc) - timedelta(days=7)
+    hard_delete_cutoff = cutoff - timedelta(days=max(1, hard_delete_days))
 
     expired_rows = (
         db.query(DiscoveredDealORM)
@@ -406,7 +415,116 @@ def prune_expired_deals(db: Session, today: Optional[date] = None) -> int:
         for row in expired_rows:
             row.status = "expired"
         db.commit()
+
+    # Hard-delete expired rows older than hard_delete_days (or legacy unknown expired rows)
+    dead_rows = (
+        db.query(DiscoveredDealORM)
+        .filter(
+            DiscoveredDealORM.status == "expired",
+            DiscoveredDealORM.is_pinned.is_(False),
+            (
+                (DiscoveredDealORM.departure_date < hard_delete_cutoff)
+                | (DiscoveredDealORM.source == "unknown")
+            ),
+        )
+        .all()
+    )
+    if dead_rows:
+        for row in dead_rows:
+            db.delete(row)
+        db.commit()
+
     return count
+
+
+def get_route_price_trend(
+    db: Session, destination_code: str, days: int = 30
+) -> Dict[str, object]:
+    """Compute daily best/average price trend and verdict for a destination over the last N days."""
+    dest_clean = (destination_code or "").strip().upper()
+    since_dt = datetime.now(timezone.utc) - timedelta(days=max(1, days))
+
+    all_deals = db.query(DiscoveredDealORM).all()
+    matching_deal_ids = {
+        d.id
+        for d in all_deals
+        if airport_matches_target(d.destination, d.destination_airport, dest_clean)
+    }
+
+    if not matching_deal_ids:
+        return {
+            "destination_code": dest_clean,
+            "days": days,
+            "series": [],
+            "current_best": None,
+            "all_time_low": None,
+            "avg_price": None,
+            "verdict": "No price history yet",
+        }
+
+    snapshots = (
+        db.query(DealPriceHistoryORM)
+        .filter(
+            DealPriceHistoryORM.deal_id.in_(matching_deal_ids),
+            DealPriceHistoryORM.recorded_at >= since_dt,
+        )
+        .order_by(DealPriceHistoryORM.recorded_at.asc())
+        .all()
+    )
+
+    by_day: Dict[str, List[DealPriceHistoryORM]] = {}
+    for snap in snapshots:
+        day_str = snap.recorded_at.strftime("%Y-%m-%d")
+        by_day.setdefault(day_str, []).append(snap)
+
+    series = []
+    all_prices: List[float] = []
+    for day_str in sorted(by_day.keys()):
+        day_snaps = by_day[day_str]
+        prices = [float(s.price) for s in day_snaps]
+        ver_prices = [float(s.price) for s in day_snaps if s.is_verified]
+        all_prices.extend(prices)
+        series.append(
+            {
+                "date": day_str,
+                "min_price": round(min(prices), 2),
+                "verified_min": round(min(ver_prices), 2) if ver_prices else None,
+                "avg_price": round(sum(prices) / len(prices), 2),
+                "samples": len(prices),
+            }
+        )
+
+    active_deals = get_deals(db, destination=dest_clean, limit=200)
+    active_prices = [float(d.price) for d in active_deals]
+    verified_active = [float(d.price) for d in active_deals if d.is_verified]
+    current_best = (
+        round(min(verified_active), 2)
+        if verified_active
+        else (round(min(active_prices), 2) if active_prices else None)
+    )
+    all_time_low = round(min(all_prices), 2) if all_prices else current_best
+    avg_price = round(sum(all_prices) / len(all_prices), 2) if all_prices else current_best
+
+    verdict = "Tracking started"
+    if current_best is not None and avg_price is not None and len(all_prices) >= 2:
+        if all_time_low is not None and current_best <= all_time_low * 1.05:
+            verdict = "Great deal — near lowest seen"
+        elif current_best <= avg_price * 0.92:
+            verdict = "Good price — below average"
+        elif current_best >= avg_price * 1.12:
+            verdict = "Higher than usual"
+        else:
+            verdict = "Typical price for this route"
+
+    return {
+        "destination_code": dest_clean,
+        "days": days,
+        "series": series,
+        "current_best": current_best,
+        "all_time_low": all_time_low,
+        "avg_price": avg_price,
+        "verdict": verdict,
+    }
 
 
 def cleanup_duplicate_deals(db: Session) -> int:
@@ -559,7 +677,11 @@ def get_deals(
                 # Drop orphaned deals whose destination target has been deleted
                 continue
             if any(
-                r.price <= t.max_price and t.min_nights <= r.duration_nights <= t.max_nights
+                r.price <= t.max_price
+                and t.min_nights <= r.duration_nights <= t.max_nights
+                and (not getattr(t, "date_from", None) or r.departure_date >= t.date_from)
+                and (not getattr(t, "date_to", None) or r.departure_date <= t.date_to)
+                and (not getattr(t, "weekends_only", False) or is_weekend_trip(r.departure_date, r.return_date))
                 for t in matched_targets
             ):
                 filtered.append(r)

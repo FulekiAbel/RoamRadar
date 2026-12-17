@@ -161,3 +161,39 @@ def test_search_target_matches():
     )
     assert disabled_target.matches(qualifying_deal) is False
 
+
+def test_search_target_date_range_and_weekends_only():
+    target = SearchTarget(
+        destination_code="VLC",
+        destination_name="Valencia",
+        max_price=60.0,
+        min_nights=2,
+        max_nights=4,
+        date_from=date(2027, 2, 1),
+        date_to=date(2027, 2, 28),
+        weekends_only=True,
+    )
+
+    # Fri Feb 5 -> Sun Feb 7 (2 nights, weekend, inside Feb) -> MATCH
+    wk_deal = FlightDeal(
+        origin="BUD",
+        destination="VLC",
+        departure_date=date(2027, 2, 5),
+        return_date=date(2027, 2, 7),
+        airline="Ryanair",
+        price=44.0,
+    )
+    assert target.matches(wk_deal) is True
+
+    # Tue Feb 2 -> Thu Feb 4 (midweek) -> REJECT
+    midweek = wk_deal.model_copy(
+        update={"departure_date": date(2027, 2, 2), "return_date": date(2027, 2, 4)}
+    )
+    assert target.matches(midweek) is False
+
+    # Fri Mar 5 -> Sun Mar 7 (outside date_to) -> REJECT
+    out_of_range = wk_deal.model_copy(
+        update={"departure_date": date(2027, 3, 5), "return_date": date(2027, 3, 7)}
+    )
+    assert target.matches(out_of_range) is False
+

@@ -17,7 +17,7 @@ from roamradar.core.airports import (
     resolve_location_input,
     search_locations,
 )
-from roamradar.core.models import FlightDeal
+from roamradar.core.models import FlightDeal, SearchTarget
 from roamradar.db.database import SessionLocal
 from roamradar.db.repository import (
     delete_target,
@@ -27,8 +27,10 @@ from roamradar.db.repository import (
     get_deal_price_history,
     get_deals,
     get_recent_runs,
+    get_route_price_trend,
     get_target_by_id,
     record_price_snapshot,
+    save_deal,
     set_app_setting,
     toggle_deal_pinned,
     toggle_target_enabled,
@@ -61,6 +63,9 @@ class TargetPayload(BaseModel):
     min_nights: int = Field(2, ge=0)
     max_nights: int = Field(7, ge=0)
     window_months: int = Field(6, ge=1, le=12)
+    date_from: Optional[date] = None
+    date_to: Optional[date] = None
+    weekends_only: bool = False
     direct_only: bool = True
     enabled: bool = True
 
@@ -86,6 +91,9 @@ def target_to_dict(t) -> Dict[str, Any]:
         "min_nights": t.min_nights,
         "max_nights": t.max_nights,
         "window_months": t.window_months,
+        "date_from": t.date_from.isoformat() if getattr(t, "date_from", None) else None,
+        "date_to": t.date_to.isoformat() if getattr(t, "date_to", None) else None,
+        "weekends_only": bool(getattr(t, "weekends_only", False)),
         "direct_only": bool(getattr(t, "direct_only", True)),
         "enabled": t.enabled,
         "created_at": t.created_at.isoformat() if t.created_at else None,
@@ -241,6 +249,11 @@ def create_or_update_target(
             status_code=400,
             detail="max_nights must be greater than or equal to min_nights",
         )
+    if payload.date_from and payload.date_to and payload.date_to < payload.date_from:
+        raise HTTPException(
+            status_code=400,
+            detail="End date must be on or after start date",
+        )
 
     resolved = resolve_location_input(
         destination_code=payload.destination_code,
@@ -309,6 +322,77 @@ async def scan_single_target(
         "status": summary.get("status"),
         "deals_found": summary.get("deals_found", 0),
         "verifications_used": summary.get("verifications_used", 0),
+    }
+
+
+@router.post("/api/targets/{target_id}/calendar-scan")
+async def calendar_scan_target(
+    target_id: int,
+    request: Request,
+    trip_days: Optional[int] = Query(None, ge=1, le=21),
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Spend 1 SerpApi credit to pull up to 60 days of live all-airline Google Flights prices."""
+    target_orm = get_target_by_id(db, target_id)
+    if not target_orm:
+        raise HTTPException(status_code=404, detail="Target not found")
+
+    engine = getattr(request.app.state, "engine", None)
+    verification_provider = getattr(engine, "verification_provider", None) if engine else None
+    if not isinstance(verification_provider, SerpApiGoogleFlightsProvider) or not verification_provider.api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="SerpApi key is not configured. Add SERPAPI_API_KEY in .env to run Google Flights Calendar scans.",
+        )
+
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    target_model = SearchTarget(
+        destination_code=target_orm.destination_code,
+        destination_name=target_orm.destination_name,
+        max_price=target_orm.max_price,
+        min_nights=target_orm.min_nights,
+        max_nights=target_orm.max_nights,
+        window_months=target_orm.window_months,
+        date_from=getattr(target_orm, "date_from", None),
+        date_to=getattr(target_orm, "date_to", None),
+        weekends_only=bool(getattr(target_orm, "weekends_only", False)),
+        direct_only=bool(getattr(target_orm, "direct_only", True)),
+        enabled=True,
+    )
+
+    deals = await verification_provider.discover_calendar_deals(
+        origin=origin,
+        target=target_model,
+        trip_days=trip_days,
+    )
+
+    saved_count = 0
+    for deal in deals:
+        save_deal(db, deal, target_id=target_orm.id)
+        saved_count += 1
+
+    return {
+        "target_id": target_orm.id,
+        "destination_code": target_orm.destination_code,
+        "destination_name": target_orm.destination_name,
+        "credits_used": 1,
+        "deals_found": saved_count,
+    }
+
+
+@router.get("/api/routes/{destination_code}/trend")
+def get_route_trend_endpoint(
+    destination_code: str,
+    days: int = Query(30, ge=1, le=180),
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Return 30-day route-level best/average price trend and deal verdict."""
+    trend = get_route_price_trend(db, destination_code, days=days)
+    meta = get_target_metadata(destination_code)
+    return {
+        **trend,
+        "name": meta.get("name", destination_code),
+        "flag": meta.get("flag", "✈️"),
     }
 
 

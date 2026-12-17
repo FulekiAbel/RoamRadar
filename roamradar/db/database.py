@@ -87,6 +87,9 @@ DEFAULT_SEARCH_TARGETS = [
 _SQLITE_COLUMN_MIGRATIONS = {
     "search_targets": [
         ("direct_only", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("date_from", "DATE"),
+        ("date_to", "DATE"),
+        ("weekends_only", "BOOLEAN NOT NULL DEFAULT 0"),
     ],
     "discovered_deals": [
         ("origin_airport", "VARCHAR(10)"),

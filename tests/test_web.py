@@ -337,3 +337,34 @@ def test_single_target_scan_pin_watchlist_and_settings(client_with_test_db):
     assert remaining_bcn == []
     all_remaining = client_with_test_db.get("/api/deals").json()
     assert all(d["destination"] != "BCN" for d in all_remaining)
+
+
+def test_route_trend_and_target_date_window(client_with_test_db):
+    # Create target with date range + weekends_only
+    res = client_with_test_db.post(
+        "/api/targets",
+        json={
+            "query": "Valencia",
+            "max_price": 80.0,
+            "min_nights": 2,
+            "max_nights": 4,
+            "date_from": "2027-02-01",
+            "date_to": "2027-03-31",
+            "weekends_only": True,
+        },
+    )
+    assert res.status_code == 200
+    t = res.json()
+    assert t["destination_code"] == "VLC"
+    assert t["date_from"] == "2027-02-01"
+    assert t["date_to"] == "2027-03-31"
+    assert t["weekends_only"] is True
+
+    # Trigger scan and inspect route trend endpoint
+    client_with_test_db.post(f"/api/targets/{t['id']}/scan")
+    trend_res = client_with_test_db.get("/api/routes/VLC/trend?days=30")
+    assert trend_res.status_code == 200
+    trend = trend_res.json()
+    assert trend["destination_code"] == "VLC"
+    assert "verdict" in trend
+    assert "series" in trend

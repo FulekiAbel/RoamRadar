@@ -1,10 +1,10 @@
-"""Direct live flight discovery provider using Ryanair's public FareFinder v4 API."""
+"""Direct live flight discovery provider using Ryanair FareFinder v4 (daily calendar pairing + roundTrip fallback)."""
 
 import asyncio
 import calendar
 from datetime import date, datetime, timedelta, timezone
 import logging
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from roamradar.config import settings
@@ -25,6 +25,13 @@ def _month_bounds(from_month: str, to_month: str) -> tuple[date, date]:
     last_day = calendar.monthrange(end_dt.year, end_dt.month)[1]
     end_date = date(end_dt.year, end_dt.month, last_day)
     return start_date, end_date
+
+
+def _next_month_str(month_str: str) -> str:
+    dt = datetime.strptime(month_str, "%Y-%m")
+    if dt.month == 12:
+        return f"{dt.year + 1:04d}-01"
+    return f"{dt.year:04d}-{dt.month + 1:02d}"
 
 
 def _build_ryanair_booking_url(
@@ -49,6 +56,7 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
     """Fetches real-time, bookable round-trip fares directly from Ryanair FareFinder v4."""
 
     BASE_URL = "https://www.ryanair.com/api/farfnd/v4/roundTripFares"
+    ONE_WAY_CALENDAR_URL = "https://www.ryanair.com/api/farfnd/v4/oneWayFares/{origin}/{dest}/cheapestPerDay"
     DEFAULT_HEADERS = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -63,13 +71,190 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
         currency: Optional[str] = None,
         market: str = "en-gb",
         limit_per_airport: int = 20,
+        max_deals_per_month_per_airport: int = 4,
+        use_daily_calendar: bool = True,
         client: Optional[httpx.AsyncClient] = None,
     ):
         self.currency = (currency or settings.DEFAULT_CURRENCY or "EUR").upper()
         self.market = market
         # Ryanair FareFinder v4 rejects limit > 20 with HTTP 400 InvalidLimit
         self.limit_per_airport = min(max(1, limit_per_airport), 20)
+        self.max_deals_per_month_per_airport = max(1, max_deals_per_month_per_airport)
+        self.use_daily_calendar = use_daily_calendar
         self._client = client
+
+    async def _fetch_one_way_month_calendar(
+        self,
+        client: httpx.AsyncClient,
+        semaphore: asyncio.Semaphore,
+        dep_airport: str,
+        arr_airport: str,
+        month_str: str,
+    ) -> Tuple[bool, Dict[date, Dict[str, Any]]]:
+        """Fetch cheapest daily one-way fares for a single airport pair and month.
+
+        Returns (endpoint_ok, {date: {price, currency, departure_time}}).
+        """
+        url = self.ONE_WAY_CALENDAR_URL.format(
+            origin=dep_airport.upper(),
+            dest=arr_airport.upper(),
+        )
+        params = {
+            "outboundMonthOfDate": f"{month_str}-01",
+            "currency": self.currency,
+        }
+        async with semaphore:
+            try:
+                response = await client.get(url, params=params, headers=self.DEFAULT_HEADERS)
+                if response.status_code != 200:
+                    return False, {}
+                payload = response.json()
+                fares = (payload.get("outbound") or {}).get("fares")
+                if not isinstance(fares, list):
+                    return False, {}
+
+                by_date: Dict[date, Dict[str, Any]] = {}
+                for item in fares:
+                    if item.get("unavailable") or item.get("soldOut"):
+                        continue
+                    price_obj = item.get("price") or {}
+                    val = price_obj.get("value")
+                    day_str = item.get("day") or (item.get("departureDate") or "")[:10]
+                    if val is None or len(day_str) < 10:
+                        continue
+                    try:
+                        d = date.fromisoformat(day_str[:10])
+                        dep_iso = item.get("departureDate") or ""
+                        by_date[d] = {
+                            "price": float(val),
+                            "currency": (price_obj.get("currencyCode") or self.currency).upper(),
+                            "time": dep_iso[11:16] if len(dep_iso) >= 16 else None,
+                        }
+                    except (ValueError, TypeError):
+                        continue
+                return True, by_date
+            except Exception as exc:
+                logger.debug(
+                    f"Ryanair daily calendar fetch error for {dep_airport}->{arr_airport} {month_str}: {exc}"
+                )
+                return False, {}
+
+    async def _discover_airport_via_calendar(
+        self,
+        client: httpx.AsyncClient,
+        semaphore: asyncio.Semaphore,
+        origin: str,
+        target: SearchTarget,
+        arrival_airport: str,
+        months: List[str],
+    ) -> Tuple[bool, List[FlightDeal]]:
+        """Fetch outbound & inbound daily calendars and pair all qualifying cheap round-trips."""
+        if not months:
+            return False, []
+
+        inbound_months = list(months)
+        overflow_month = _next_month_str(months[-1])
+        if overflow_month not in inbound_months:
+            inbound_months.append(overflow_month)
+
+        out_tasks = [
+            self._fetch_one_way_month_calendar(client, semaphore, origin, arrival_airport, m)
+            for m in months
+        ]
+        in_tasks = [
+            self._fetch_one_way_month_calendar(client, semaphore, arrival_airport, origin, m)
+            for m in inbound_months
+        ]
+
+        out_results, in_results = await asyncio.gather(
+            asyncio.gather(*out_tasks, return_exceptions=True),
+            asyncio.gather(*in_tasks, return_exceptions=True),
+        )
+
+        endpoint_supported = False
+        outbound_days: Dict[date, Dict[str, Any]] = {}
+        inbound_days: Dict[date, Dict[str, Any]] = {}
+
+        for res in out_results:
+            if isinstance(res, tuple):
+                ok, mapping = res
+                if ok:
+                    endpoint_supported = True
+                    outbound_days.update(mapping)
+
+        for res in in_results:
+            if isinstance(res, tuple):
+                ok, mapping = res
+                if ok:
+                    endpoint_supported = True
+                    inbound_days.update(mapping)
+
+        if not endpoint_supported:
+            return False, []
+        if not outbound_days or not inbound_days:
+            return True, []
+
+        now = datetime.now(timezone.utc)
+        today = date.today()
+        by_month: Dict[str, List[FlightDeal]] = {}
+
+        for d_out, out_info in outbound_days.items():
+            if d_out < today:
+                continue
+            if target.date_from and d_out < target.date_from:
+                continue
+            if target.date_to and d_out > target.date_to:
+                continue
+            # Quick prune: if one-way alone exceeds max_price, no return pairing can qualify
+            if out_info["price"] > target.max_price:
+                continue
+
+            for nights in range(max(0, target.min_nights), max(target.min_nights, target.max_nights) + 1):
+                d_in = d_out + timedelta(days=nights)
+                in_info = inbound_days.get(d_in)
+                if not in_info:
+                    continue
+
+                total_price = round(out_info["price"] + in_info["price"], 2)
+                if total_price > target.max_price:
+                    continue
+
+                deal = FlightDeal(
+                    origin=origin.upper(),
+                    destination=target.destination_code.upper(),
+                    origin_airport=origin.upper(),
+                    destination_airport=arrival_airport.upper(),
+                    departure_date=d_out,
+                    return_date=d_in,
+                    outbound_departure_time=out_info.get("time"),
+                    return_departure_time=in_info.get("time"),
+                    airline="Ryanair",
+                    flight_number=None,
+                    transfers=0,
+                    return_transfers=0,
+                    price=total_price,
+                    currency=out_info.get("currency") or self.currency,
+                    booking_url=_build_ryanair_booking_url(
+                        origin.upper(), arrival_airport.upper(), d_out, d_in
+                    ),
+                    is_verified=True,
+                    source="ryanair_direct",
+                    source_gate="Ryanair Live Calendar",
+                    price_updated_at=now,
+                    status="verified",
+                )
+
+                if target.matches(deal):
+                    ym = d_out.strftime("%Y-%m")
+                    by_month.setdefault(ym, []).append(deal)
+
+        # Keep the top cheapest combinations per month so every month gets balanced coverage
+        selected: List[FlightDeal] = []
+        for ym in sorted(by_month.keys()):
+            month_deals = sorted(by_month[ym], key=lambda d: (d.price, d.departure_date))
+            selected.extend(month_deals[: self.max_deals_per_month_per_airport])
+
+        return True, selected
 
     async def _fetch_airport_fares(
         self,
@@ -215,13 +400,13 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
         from_month: str,
         to_month: str,
     ) -> List[FlightDeal]:
-        """Query Ryanair live round-trip fares month-by-month across concrete airports for a target."""
+        """Query Ryanair live fares via daily calendar pairing (with roundTripFares fallback)."""
         from roamradar.providers.travelpayouts import generate_month_range
 
         months = generate_month_range(from_month, to_month)
         airports = get_airports_for_target(target.destination_code)
         today = date.today()
-        semaphore = asyncio.Semaphore(6)
+        semaphore = asyncio.Semaphore(8)
 
         should_close_client = False
         client = self._client
@@ -229,28 +414,59 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
             client = httpx.AsyncClient(timeout=15.0)
             should_close_client = True
 
-        async def _bounded_fetch(ap: str, month_str: str) -> List[FlightDeal]:
-            m_start, m_end = _month_bounds(month_str, month_str)
-            outbound_from = max(m_start, today + timedelta(days=1)) if m_end >= today else m_start
-            if outbound_from > m_end:
-                return []
-            inbound_from = outbound_from + timedelta(days=max(0, target.min_nights))
-            inbound_to = m_end + timedelta(days=max(target.min_nights, target.max_nights))
-            async with semaphore:
-                return await self._fetch_airport_fares(
+        async def _discover_for_airport(ap: str) -> List[FlightDeal]:
+            if self.use_daily_calendar:
+                supported, cal_deals = await self._discover_airport_via_calendar(
                     client=client,
+                    semaphore=semaphore,
                     origin=origin,
                     target=target,
                     arrival_airport=ap,
-                    outbound_from=outbound_from,
-                    outbound_to=m_end,
-                    inbound_from=inbound_from,
-                    inbound_to=inbound_to,
+                    months=months,
                 )
+                if supported:
+                    return cal_deals
+
+            # Fallback to /roundTripFares per month when daily calendar isn't available
+            fallback_tasks = []
+            for month_str in months:
+                m_start, m_end = _month_bounds(month_str, month_str)
+                outbound_from = max(m_start, today + timedelta(days=1)) if m_end >= today else m_start
+                if target.date_from:
+                    outbound_from = max(outbound_from, target.date_from)
+                outbound_to = min(m_end, target.date_to) if target.date_to else m_end
+                if outbound_from > outbound_to:
+                    continue
+                inbound_from = outbound_from + timedelta(days=max(0, target.min_nights))
+                inbound_to = outbound_to + timedelta(days=max(target.min_nights, target.max_nights))
+
+                async def _bounded_rt(of=outbound_from, ot=outbound_to, inf=inbound_from, int_=inbound_to):
+                    async with semaphore:
+                        return await self._fetch_airport_fares(
+                            client=client,
+                            origin=origin,
+                            target=target,
+                            arrival_airport=ap,
+                            outbound_from=of,
+                            outbound_to=ot,
+                            inbound_from=inf,
+                            inbound_to=int_,
+                        )
+
+                fallback_tasks.append(_bounded_rt())
+
+            res_list = await asyncio.gather(*fallback_tasks, return_exceptions=True)
+            out: List[FlightDeal] = []
+            for r in res_list:
+                if isinstance(r, list):
+                    out.extend(r)
+            return out
 
         try:
-            tasks = [_bounded_fetch(ap, m) for ap in airports for m in months]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(
+                *[_discover_for_airport(ap) for ap in airports],
+                return_exceptions=True,
+            )
 
             deduped = {}
             for res in results:
@@ -285,7 +501,6 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
         inbound_from = outbound_from + timedelta(days=max(0, min_nights))
         inbound_to = outbound_to + timedelta(days=max(min_nights, max_nights))
 
-        # Ryanair v4 caps limit at 20 per request
         safe_limit = min(max(1, limit), 20)
         params = {
             "departureAirportIataCode": origin.upper(),

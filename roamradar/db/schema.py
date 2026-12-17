@@ -32,6 +32,9 @@ class SearchTargetORM(Base):
     min_nights: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     max_nights: Mapped[int] = mapped_column(Integer, default=7, nullable=False)
     window_months: Mapped[int] = mapped_column(Integer, default=6, nullable=False)
+    date_from: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    date_to: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    weekends_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     direct_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(

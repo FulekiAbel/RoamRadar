@@ -6,6 +6,8 @@ let masterDeals = [];
 let allTargets = [];
 let exploreDealsCache = [];
 let exploreLoadedOnce = false;
+let lastKnownRunId = null;
+let lastSeenPricesById = {};
 
 let selectedDestination = ''; // '' = all, '__PINNED__' = saved watchlist, or target destination_code
 let selectedMonth = '';       // '' = any month, or 'YYYY-MM'
@@ -164,6 +166,98 @@ async function initDashboard() {
     loadDeals(),
     loadRuns(),
   ]);
+  // Quietly poll every 3 minutes so background auto-scans refresh UI & trigger desktop alerts
+  setInterval(pollForBackgroundScanUpdates, 180000);
+}
+
+function isDesktopNotifyEnabled() {
+  return (
+    typeof Notification !== 'undefined' &&
+    Notification.permission === 'granted' &&
+    localStorage.getItem('roamradar_desktop_notify') === 'true'
+  );
+}
+
+async function toggleDesktopNotifications() {
+  if (typeof Notification === 'undefined') {
+    showToast('Desktop notifications are not supported by this browser', true);
+    return;
+  }
+
+  if (isDesktopNotifyEnabled()) {
+    localStorage.setItem('roamradar_desktop_notify', 'false');
+    refreshDesktopNotifyUi();
+    showToast('Browser notifications turned off');
+    return;
+  }
+
+  let perm = Notification.permission;
+  if (perm !== 'granted') {
+    perm = await Notification.requestPermission();
+  }
+  if (perm === 'granted') {
+    localStorage.setItem('roamradar_desktop_notify', 'true');
+    refreshDesktopNotifyUi();
+    new Notification('RoamRadar alerts enabled', {
+      body: `We'll notify you when live deals from ${appOrigin} drop in price.`,
+    });
+  } else {
+    showToast('Notification permission was denied in browser settings', true);
+  }
+}
+
+function refreshDesktopNotifyUi() {
+  const btn = document.getElementById('desktopNotifyToggleBtn');
+  const hint = document.getElementById('desktopNotifyHint');
+  if (!btn) return;
+  if (typeof Notification === 'undefined') {
+    btn.textContent = 'Unsupported';
+    btn.disabled = true;
+    return;
+  }
+  if (isDesktopNotifyEnabled()) {
+    btn.className = 'text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800/60 font-semibold transition';
+    btn.textContent = 'On';
+    if (hint) hint.textContent = 'Desktop alerts active while this tab is open.';
+  } else {
+    btn.className = 'text-[11px] px-2.5 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium transition';
+    btn.textContent = 'Enable';
+    if (hint) hint.textContent = 'Get a desktop notification when a scan finds a new deal or price drop.';
+  }
+}
+
+function maybeNotifyPriceDrops(previousMap, currentDeals) {
+  if (!isDesktopNotifyEnabled() || Object.keys(previousMap).length === 0) return;
+  const highlights = [];
+  for (const d of currentDeals) {
+    const oldP = previousMap[d.id];
+    if (oldP === undefined && d.is_verified) {
+      highlights.push(`New live deal: ${d.origin_airport || d.origin}→${d.destination_airport || d.destination} €${Number(d.price).toFixed(2)}`);
+    } else if (oldP !== undefined && (oldP - d.price) >= 2.0) {
+      highlights.push(`Price drop: ${d.origin_airport || d.origin}→${d.destination_airport || d.destination} now €${Number(d.price).toFixed(2)} (was €${Number(oldP).toFixed(2)})`);
+    }
+  }
+  if (highlights.length > 0) {
+    new Notification(`RoamRadar: ${highlights.length} flight ${highlights.length === 1 ? 'update' : 'updates'}`, {
+      body: highlights.slice(0, 3).join('\n'),
+    });
+  }
+}
+
+async function pollForBackgroundScanUpdates() {
+  try {
+    const res = await fetch('/api/runs?limit=1');
+    if (!res.ok) return;
+    const runs = await res.json();
+    if (runs.length > 0 && lastKnownRunId !== null && runs[0].id > lastKnownRunId) {
+      lastKnownRunId = runs[0].id;
+      const prevMap = { ...lastSeenPricesById };
+      await Promise.all([loadDeals(), loadRuns(), loadQuota()]);
+      maybeNotifyPriceDrops(prevMap, masterDeals);
+    }
+  } catch (err) {
+    // Silent background poll failure
+  }
 }
 
 async function loadQuota(refresh = false) {
@@ -331,6 +425,11 @@ async function loadDeals() {
     const res = await fetch('/api/deals?limit=500');
     if (!res.ok) throw new Error('Failed to fetch deals');
     masterDeals = await res.json();
+    const map = {};
+    for (const d of masterDeals) {
+      if (d.id) map[d.id] = Number(d.price);
+    }
+    lastSeenPricesById = map;
     updatePriceDropsBanner();
     renderDeals();
   } catch (err) {
@@ -721,6 +820,10 @@ function renderDeals() {
             <h2 class="text-sm font-bold text-white">${escapeHtml(destName)}</h2>
             ${countryHint}
             <span class="text-xs font-semibold text-emerald-400">from €${cheapestPrice.toFixed(2)}</span>
+            <button onclick="openRouteTrend('${escapeHtml(destCode)}')" class="text-[11px] text-slate-400 hover:text-cyan-300 transition inline-flex items-center gap-1" title="View 30-day route price trend">
+              <i class="fa-solid fa-chart-area text-[10px]"></i>
+              <span>Trend</span>
+            </button>
           </div>
           <span class="text-[11px] text-slate-500 shrink-0">
             ${deals.length} ${deals.length === 1 ? 'deal' : 'deals'}${target ? ` · limit €${Number(target.max_price).toFixed(0)}` : ''}
@@ -928,6 +1031,51 @@ function closeHistoryModal() {
   document.getElementById('historyModal')?.classList.add('hidden');
 }
 
+async function openRouteTrend(destCode) {
+  const modal = document.getElementById('historyModal');
+  const title = document.getElementById('historyTitle');
+  const subtitle = document.getElementById('historySubtitle');
+  const chartBox = document.getElementById('historyChartContainer');
+  const tbody = document.getElementById('historyTableBody');
+
+  modal.classList.remove('hidden');
+  title.textContent = `${getDestinationFlag(destCode)} ${getDestinationDisplayName(destCode)} — 30-Day Trend`;
+  subtitle.textContent = 'Loading route price trend...';
+  chartBox.innerHTML = '<p class="text-xs text-slate-400 text-center py-6"><i class="fa-solid fa-spinner fa-spin mr-1"></i> Loading...</p>';
+  tbody.innerHTML = '';
+
+  try {
+    const res = await fetch(`/api/routes/${encodeURIComponent(destCode)}/trend?days=30`);
+    if (!res.ok) throw new Error('Failed to load route trend');
+    const data = await res.json();
+    const series = data.series || [];
+
+    const bestTxt = data.current_best != null ? `Now €${Number(data.current_best).toFixed(2)}` : 'No active deals';
+    const avgTxt = data.avg_price != null ? `30d avg €${Number(data.avg_price).toFixed(2)}` : '';
+    subtitle.textContent = [data.verdict, bestTxt, avgTxt].filter(Boolean).join(' · ');
+
+    const sparkInput = series.map(s => ({
+      price: s.verified_min ?? s.min_price,
+      is_verified: s.verified_min != null,
+    }));
+    chartBox.innerHTML = renderPriceSparkline(sparkInput);
+
+    if (series.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="3" class="px-3 py-4 text-center text-slate-500">No route snapshots recorded yet.</td></tr>';
+    } else {
+      tbody.innerHTML = [...series].reverse().map(s => `
+        <tr>
+          <td class="px-3 py-2 text-slate-300">${escapeHtml(s.date)}</td>
+          <td class="px-3 py-2 text-slate-400">Avg €${Number(s.avg_price).toFixed(2)} (${s.samples} samples)</td>
+          <td class="px-3 py-2 text-right font-semibold text-emerald-400">€${Number(s.min_price).toFixed(2)}</td>
+        </tr>
+      `).join('');
+    }
+  } catch (err) {
+    chartBox.innerHTML = `<p class="text-xs text-rose-400 text-center py-4">${escapeHtml(err.message)}</p>`;
+  }
+}
+
 // -------------------------------------------------------------
 // Targets Management
 // -------------------------------------------------------------
@@ -964,6 +1112,10 @@ function renderTargets() {
   container.innerHTML = sorted.map(t => {
     const isCountry = t.kind === 'country';
     const sub = isCountry ? `Top 3 cities: ${t.cities_summary}` : `${t.destination_code}`;
+    const windowStr = (t.date_from || t.date_to)
+      ? `${t.date_from ? formatShortDate(t.date_from) : 'Now'} – ${t.date_to ? formatShortDate(t.date_to) : `+${t.window_months}m`}`
+      : `${t.window_months}m`;
+    const wkNote = t.weekends_only ? ' · Weekends' : '';
     return `
       <div class="bg-slate-900/75 border ${t.enabled ? 'border-slate-800' : 'border-slate-900 opacity-55'} rounded-xl p-4 flex flex-col justify-between space-y-3">
         <div class="flex items-start justify-between gap-2">
@@ -982,15 +1134,20 @@ function renderTargets() {
         <p class="text-xs text-slate-300">
           <span class="font-semibold text-emerald-400">≤ €${Number(t.max_price).toFixed(0)}</span>
           <span class="text-slate-600 mx-1">·</span>
-          ${t.min_nights}–${t.max_nights} nights
+          ${t.min_nights}–${t.max_nights}n
           <span class="text-slate-600 mx-1">·</span>
-          ${t.window_months}m${t.direct_only ? '' : ' · any stops'}
+          ${escapeHtml(windowStr)}${wkNote}${t.direct_only ? '' : ' · any stops'}
         </p>
 
         <div class="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs">
-          <button onclick="runSingleTargetScan(${t.id}, '${escapeHtml(t.destination_name)}', true)" class="text-cyan-400 hover:text-cyan-300 transition">
-            Scan now
-          </button>
+          <div class="flex items-center space-x-3">
+            <button onclick="runSingleTargetScan(${t.id}, '${escapeHtml(t.destination_name)}', true)" class="text-cyan-400 hover:text-cyan-300 transition">
+              Scan
+            </button>
+            <button onclick="runGoogleCalendarScan(${t.id}, '${escapeHtml(t.destination_name)}')" class="text-blue-400 hover:text-blue-300 transition" title="Spend 1 Google credit to pull 60 days of live all-airline fares (Wizz Air, Ryanair, etc.)">
+              Google Cal (1cr)
+            </button>
+          </div>
           <div class="flex items-center space-x-3">
             <button onclick="openTargetModalById(${t.id})" class="text-slate-400 hover:text-white transition">Edit</button>
             <button onclick="deleteTarget(${t.id})" class="text-rose-400/80 hover:text-rose-400 transition">Remove</button>
@@ -999,6 +1156,29 @@ function renderTargets() {
       </div>
     `;
   }).join('');
+}
+
+async function runGoogleCalendarScan(targetId, label) {
+  setScanningState(true, `Running 60-day Google Flights Calendar scan for ${label} (1 credit)...`);
+  try {
+    const res = await fetch(`/api/targets/${targetId}/calendar-scan`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Google Calendar scan failed');
+    }
+    const result = await res.json();
+    await Promise.all([loadDeals(), loadQuota(true)]);
+    if (result.destination_code) {
+      selectedDestination = result.destination_code;
+      selectedMonth = '';
+      switchTab('deals');
+    }
+    showToast(`Google Calendar: found ${result.deals_found || 0} live all-airline deals for ${label} (1 credit used)`);
+  } catch (err) {
+    showToast(err.message || 'Google Calendar scan failed', true);
+  } finally {
+    setScanningState(false);
+  }
 }
 
 async function runSingleTargetScan(targetId, label, switchToDealsAfter = false) {
@@ -1206,6 +1386,9 @@ function openTargetModal(targetData = null) {
   const minN = document.getElementById('targetMinNights');
   const maxN = document.getElementById('targetMaxNights');
   const winM = document.getElementById('targetWindowMonths');
+  const dateFrom = document.getElementById('targetDateFrom');
+  const dateTo = document.getElementById('targetDateTo');
+  const weekendsOnly = document.getElementById('targetWeekendsOnly');
   const directOnly = document.getElementById('targetDirectOnly');
   const enabled = document.getElementById('targetEnabled');
 
@@ -1231,6 +1414,9 @@ function openTargetModal(targetData = null) {
     minN.value = targetData.min_nights;
     maxN.value = targetData.max_nights;
     winM.value = String(targetData.window_months);
+    if (dateFrom) dateFrom.value = targetData.date_from || '';
+    if (dateTo) dateTo.value = targetData.date_to || '';
+    if (weekendsOnly) weekendsOnly.checked = Boolean(targetData.weekends_only);
     directOnly.checked = targetData.direct_only !== false;
     enabled.checked = targetData.enabled;
   } else {
@@ -1247,6 +1433,9 @@ function openTargetModal(targetData = null) {
     minN.value = 2;
     maxN.value = 7;
     winM.value = '6';
+    if (dateFrom) dateFrom.value = '';
+    if (dateTo) dateTo.value = '';
+    if (weekendsOnly) weekendsOnly.checked = false;
     directOnly.checked = true;
     enabled.checked = true;
   }
@@ -1267,11 +1456,16 @@ async function handleTargetFormSubmit(event) {
   const codeVal = document.getElementById('targetCode').value.trim().toUpperCase();
   const nameVal = document.getElementById('targetName').value.trim();
 
+  const dfVal = document.getElementById('targetDateFrom')?.value || null;
+  const dtVal = document.getElementById('targetDateTo')?.value || null;
   const payload = {
     max_price: parseFloat(document.getElementById('targetMaxPrice').value),
     min_nights: parseInt(document.getElementById('targetMinNights').value, 10),
     max_nights: parseInt(document.getElementById('targetMaxNights').value, 10),
     window_months: parseInt(document.getElementById('targetWindowMonths').value, 10),
+    date_from: dfVal,
+    date_to: dtVal,
+    weekends_only: Boolean(document.getElementById('targetWeekendsOnly')?.checked),
     direct_only: Boolean(document.getElementById('targetDirectOnly')?.checked ?? true),
     enabled: Boolean(document.getElementById('targetEnabled')?.checked ?? true),
   };
@@ -1314,6 +1508,7 @@ async function handleTargetFormSubmit(event) {
 // -------------------------------------------------------------
 async function openSettingsModal() {
   document.getElementById('settingsModal')?.classList.remove('hidden');
+  refreshDesktopNotifyUi();
   try {
     const [res, quotaData] = await Promise.all([
       fetch('/api/settings'),
@@ -1417,6 +1612,7 @@ async function loadRuns() {
 
     const lastEl = document.getElementById('lastScanCompact');
     if (lastEl && runs.length > 0) {
+      lastKnownRunId = runs[0].id;
       lastEl.textContent = `Updated ${formatRelativeTime(runs[0].started_at)}`;
     }
   } catch (err) {
@@ -1469,6 +1665,7 @@ async function triggerManualScan() {
   const shouldVerify = Boolean(document.getElementById('scanVerifyCheckbox')?.checked);
   setScanningState(true, `Scanning active targets from ${appOrigin}...`);
 
+  const prevMap = { ...lastSeenPricesById };
   try {
     const res = await fetch(`/api/scan?verify=${shouldVerify}`, { method: 'POST' });
     if (!res.ok) {
@@ -1478,6 +1675,7 @@ async function triggerManualScan() {
     const result = await res.json();
     showToast(`Scan complete — ${result.deals_found || 0} deals found`);
     await Promise.all([loadDeals(), loadRuns(), loadTargets(), loadProviderStatus(), loadQuota(shouldVerify)]);
+    maybeNotifyPriceDrops(prevMap, masterDeals);
   } catch (err) {
     showToast(err.message || 'Scan failed', true);
   } finally {

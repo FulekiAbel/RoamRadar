@@ -553,3 +553,89 @@ def test_serpapi_account_quota_lookup():
         assert quota["remaining"] == 238
 
     asyncio.run(_run())
+
+
+def test_ryanair_daily_calendar_pairing_finds_multiple_trips():
+    from roamradar.providers.ryanair import RyanairDirectProvider
+
+    async def _run():
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if "/oneWayFares/BUD/VLC/cheapestPerDay" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "outbound": {
+                            "fares": [
+                                {"day": "2027-02-05", "departureDate": "2027-02-05T17:40:00", "price": {"value": 20.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                                {"day": "2027-02-12", "departureDate": "2027-02-12T17:40:00", "price": {"value": 22.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                            ]
+                        }
+                    },
+                )
+            if "/oneWayFares/VLC/BUD/cheapestPerDay" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "outbound": {
+                            "fares": [
+                                {"day": "2027-02-07", "departureDate": "2027-02-07T21:00:00", "price": {"value": 19.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                                {"day": "2027-02-08", "departureDate": "2027-02-08T21:00:00", "price": {"value": 18.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                                {"day": "2027-02-15", "departureDate": "2027-02-15T21:00:00", "price": {"value": 21.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                            ]
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+            provider = RyanairDirectProvider(client=client)
+            target = SearchTarget(
+                destination_code="VLC",
+                destination_name="Valencia, Spain",
+                max_price=50.0,
+                min_nights=2,
+                max_nights=4,
+            )
+            deals = await provider.discover_deals("BUD", target, "2027-02", "2027-02")
+
+        # Should find all 3 valid paired round-trips (Feb 5->7 €39, Feb 5->8 €38, Feb 12->15 €43)
+        assert len(deals) == 3
+        assert deals[0].price == 38.0
+        assert deals[0].departure_date == date(2027, 2, 5)
+        assert deals[0].return_date == date(2027, 2, 8)
+        assert deals[0].outbound_departure_time == "17:40"
+        assert deals[0].return_departure_time == "21:00"
+        assert deals[0].is_verified is True
+        assert deals[0].source == "ryanair_direct"
+
+    asyncio.run(_run())
+
+
+def test_serpapi_google_flights_calendar_discovery():
+    async def _run():
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.params.get("engine") == "google_flights_calendar"
+            assert request.url.params.get("departure_id") == "BUD"
+            assert request.url.params.get("arrival_id") == "STN,LTN,LGW,LHR,LCY"
+            return httpx.Response(
+                200,
+                json={
+                    "prices": [
+                        {"outbound_date": "2027-02-05", "return_date": "2027-02-09", "price": 44, "low_price": True},
+                        {"outbound_date": "2027-02-12", "return_date": "2027-02-16", "price": 95, "low_price": False},
+                    ]
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+            provider = SerpApiGoogleFlightsProvider(api_key="test_key", client=client)
+            target = SearchTarget(destination_code="LON", destination_name="London", max_price=70.0)
+            deals = await provider.discover_calendar_deals("BUD", target, trip_days=4)
+
+        assert len(deals) == 1
+        assert deals[0].price == 44.0
+        assert deals[0].source == "google_flights"
+        assert deals[0].is_verified is True
+
+    asyncio.run(_run())

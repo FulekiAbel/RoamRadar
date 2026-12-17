@@ -74,6 +74,14 @@ class FlightDeal(BaseModel):
         return self
 
 
+def is_weekend_trip(departure_date: date, return_date: date) -> bool:
+    """Return True for weekend/long-weekend trips (Thu/Fri/Sat out, Sun/Mon back, 2–4 nights)."""
+    nights = (return_date - departure_date).days
+    dep_wd = departure_date.weekday()  # Mon=0 .. Thu=3, Fri=4, Sat=5, Sun=6
+    ret_wd = return_date.weekday()
+    return dep_wd in (3, 4, 5) and ret_wd in (6, 0) and 2 <= nights <= 4
+
+
 class SearchTarget(BaseModel):
     """Search target criteria for monitoring flight deals."""
 
@@ -83,6 +91,9 @@ class SearchTarget(BaseModel):
     min_nights: int = 2
     max_nights: int = 7
     window_months: int = 6
+    date_from: Optional[date] = None
+    date_to: Optional[date] = None
+    weekends_only: bool = False
     direct_only: bool = True
     enabled: bool = True
 
@@ -94,6 +105,8 @@ class SearchTarget(BaseModel):
             raise ValueError("max_nights must be greater than or equal to min_nights")
         if self.max_price < 0:
             raise ValueError("max_price must be non-negative")
+        if self.date_from and self.date_to and self.date_to < self.date_from:
+            raise ValueError("date_to cannot be earlier than date_from")
         self.destination_code = self.destination_code.strip().upper()
         return self
 
@@ -106,6 +119,12 @@ class SearchTarget(BaseModel):
         ):
             return False
         if not (self.min_nights <= deal.duration_nights <= self.max_nights):
+            return False
+        if self.date_from and deal.departure_date < self.date_from:
+            return False
+        if self.date_to and deal.departure_date > self.date_to:
+            return False
+        if self.weekends_only and not is_weekend_trip(deal.departure_date, deal.return_date):
             return False
         if self.direct_only and not deal.is_direct:
             return False

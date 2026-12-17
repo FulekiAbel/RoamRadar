@@ -1,14 +1,14 @@
 """SerpApi Google Flights verification provider with exact airport resolution."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import httpx
 
 from roamradar.config import settings
 from roamradar.core.airports import get_google_flights_arrival_id, resolve_airline_name
-from roamradar.core.models import FlightDeal
+from roamradar.core.models import FlightDeal, SearchTarget
 from roamradar.providers.base import FlightVerificationProvider
 
 logger = logging.getLogger(__name__)
@@ -209,3 +209,120 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                 await client.aclose()
 
         return deal
+
+    async def discover_calendar_deals(
+        self,
+        origin: str,
+        target: SearchTarget,
+        trip_days: Optional[int] = None,
+        date_range_start: Optional[date] = None,
+        date_range_end: Optional[date] = None,
+    ) -> List[FlightDeal]:
+        """Use 1 SerpApi google_flights_calendar credit to fetch up to 60 days of live all-airline fares."""
+        if not self.api_key:
+            logger.warning("SERPAPI_API_KEY is missing. Cannot run Google Flights Calendar scan.")
+            return []
+
+        today = date.today()
+        start_d = date_range_start or target.date_from or (today + timedelta(days=3))
+        if start_d < today:
+            start_d = today + timedelta(days=1)
+        end_d = date_range_end or target.date_to or (start_d + timedelta(days=60))
+        if end_d < start_d:
+            end_d = start_d + timedelta(days=30)
+
+        nights = (
+            trip_days
+            if trip_days is not None
+            else max(target.min_nights, min(target.max_nights, 3 if target.weekends_only else 4))
+        )
+
+        departure_id = origin.upper()
+        arrival_id = get_google_flights_arrival_id(target.destination_code)
+        primary_dest_ap = arrival_id.split(",")[0]
+
+        params = {
+            "engine": "google_flights_calendar",
+            "departure_id": departure_id,
+            "arrival_id": arrival_id,
+            "date_range_start": start_d.isoformat(),
+            "date_range_end": end_d.isoformat(),
+            "type": "1",
+            "round_trip_days": str(max(1, nights)),
+            "currency": settings.DEFAULT_CURRENCY.upper(),
+            "hl": "en",
+            "api_key": self.api_key,
+        }
+        if target.direct_only:
+            params["stops"] = "1"
+
+        should_close_client = False
+        client = self._client
+        if client is None:
+            client = httpx.AsyncClient(timeout=25.0)
+            should_close_client = True
+
+        deals: List[FlightDeal] = []
+        now = datetime.now(timezone.utc)
+
+        try:
+            response = await client.get(self.BASE_URL, params=params)
+            self.invalidate_quota_cache()
+            if response.status_code != 200:
+                logger.warning(
+                    f"SerpApi google_flights_calendar returned HTTP {response.status_code}: {response.text}"
+                )
+                return []
+
+            payload = response.json()
+            if "error" in payload:
+                logger.warning(f"SerpApi calendar error: {payload['error']}")
+                return []
+
+            entries = payload.get("prices") or payload.get("calendar") or []
+            for entry in entries:
+                try:
+                    raw_price = entry.get("price")
+                    dep_str = entry.get("outbound_date") or entry.get("departure")
+                    ret_str = entry.get("return_date") or entry.get("return")
+                    if raw_price is None or not dep_str or not ret_str:
+                        continue
+
+                    dep_d = date.fromisoformat(str(dep_str)[:10])
+                    ret_d = date.fromisoformat(str(ret_str)[:10])
+                    price = round(float(raw_price), 2)
+                    if price <= 0 or ret_d < dep_d:
+                        continue
+
+                    deal = FlightDeal(
+                        origin=departure_id,
+                        destination=target.destination_code.upper(),
+                        origin_airport=departure_id,
+                        destination_airport=primary_dest_ap,
+                        departure_date=dep_d,
+                        return_date=ret_d,
+                        airline="All Airlines (Google)",
+                        transfers=0,
+                        return_transfers=0,
+                        price=price,
+                        currency=settings.DEFAULT_CURRENCY.upper(),
+                        is_verified=True,
+                        source="google_flights",
+                        source_gate="Google Flights Calendar",
+                        price_updated_at=now,
+                        status="verified",
+                    )
+                    if target.matches(deal):
+                        deals.append(deal)
+                except Exception as parse_err:
+                    logger.debug(f"Skipping calendar entry: {parse_err}")
+                    continue
+
+            deals.sort(key=lambda d: (d.price, d.departure_date))
+            return deals[:15]
+        except httpx.RequestError as exc:
+            logger.error(f"Network error during SerpApi calendar scan: {exc}")
+            return []
+        finally:
+            if should_close_client:
+                await client.aclose()

@@ -109,6 +109,9 @@ class MonitoringEngine:
                                         min_nights=rec.min_nights,
                                         max_nights=rec.max_nights,
                                         window_months=rec.window_months,
+                                        date_from=getattr(rec, "date_from", None),
+                                        date_to=getattr(rec, "date_to", None),
+                                        weekends_only=bool(getattr(rec, "weekends_only", False)),
                                         direct_only=bool(getattr(rec, "direct_only", True)),
                                         enabled=True,
                                     ),
@@ -121,7 +124,16 @@ class MonitoringEngine:
                         target_records = get_active_target_records(db)
 
                     for target_id, target in target_records:
-                        from_month, to_month = compute_month_window(now, target.window_months)
+                        if target.date_from and target.date_to:
+                            from_month = target.date_from.strftime("%Y-%m")
+                            to_month = target.date_to.strftime("%Y-%m")
+                        elif target.date_from:
+                            from_month, to_month = compute_month_window(
+                                datetime(target.date_from.year, target.date_from.month, 1, tzinfo=timezone.utc),
+                                target.window_months,
+                            )
+                        else:
+                            from_month, to_month = compute_month_window(now, target.window_months)
                         discovered = await self.discovery_provider.discover_deals(
                             origin=self.origin,
                             target=target,
