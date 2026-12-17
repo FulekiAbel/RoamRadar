@@ -633,12 +633,12 @@ function renderDealCard(deal, options = {}) {
     : '';
   const weekend = isWeekendTrip(deal.departure_date, deal.return_date, deal.duration_nights);
 
-  // Price block: bold total price for N adults (+ subtle per-person breakdown when adults > 1)
-  const pax = deal.adults || appAdults || 1;
+  // Price block: bold total price for this target/deal's passenger count (+ per-person breakdown if > 1)
+  const pax = Math.max(1, parseInt(deal.adults || 1, 10));
   const displayPrice = deal.total_price != null ? Number(deal.total_price) : Number(deal.price) * pax;
   const perPersonPrice = Number(deal.price);
   const perPersonNote = pax > 1
-    ? `<div class="text-[10px] text-slate-500">€${perPersonPrice.toFixed(2)} / person</div>`
+    ? `<div class="text-[10px] text-slate-500">€${perPersonPrice.toFixed(2)}/pp · ${pax} adults</div>`
     : '';
 
   let priceHtml = '';
@@ -851,7 +851,8 @@ function renderDeals() {
     const flag = getDestinationFlag(destCode);
     const verifiedDeals = deals.filter(d => d.is_verified);
     const bestPool = verifiedDeals.length > 0 ? verifiedDeals : deals;
-    const cheapestPrice = Math.min(...bestPool.map(d => d.price)) * appAdults;
+    const targetPax = Math.max(1, parseInt(target?.adults || bestPool[0]?.adults || 1, 10));
+    const cheapestPrice = Math.min(...bestPool.map(d => d.price)) * targetPax;
     const countryHint = target?.kind === 'country' && target?.cities_summary
       ? `<span class="text-xs text-slate-500 font-normal">· ${escapeHtml(target.cities_summary)}</span>`
       : '';
@@ -866,10 +867,10 @@ function renderDeals() {
         typicalLabel = `${formatMonthLabel(selectedMonth).split(' ')[0]} median`;
       }
     }
-    const typicalTotal = typicalPrice ? typicalPrice * appAdults : null;
-    const paxTag = appAdults > 1 ? ` (${appAdults} adults)` : '';
+    const typicalTotal = typicalPrice ? typicalPrice * targetPax : null;
+    const paxTag = targetPax > 1 ? ` (${targetPax} adults)` : '';
     const typicalBadge = typicalTotal
-      ? `<span class="text-xs text-slate-400" title="Unfiltered monthly median round-trip fare for ${appAdults} ${appAdults === 1 ? 'adult' : 'adults'}">· ${escapeHtml(typicalLabel)} ~€${Number(typicalTotal).toFixed(0)}</span>`
+      ? `<span class="text-xs text-slate-400" title="Unfiltered monthly median round-trip fare for ${targetPax} ${targetPax === 1 ? 'adult' : 'adults'}">· ${escapeHtml(typicalLabel)} ~€${Number(typicalTotal).toFixed(0)}</span>`
       : '';
 
     html += `
@@ -932,12 +933,13 @@ async function loadExploreDeals() {
   `;
 
   try {
+    const exploreAdults = document.getElementById('exploreAdults')?.value || '1';
     const params = new URLSearchParams({
       max_price: maxPrice,
       min_nights: minNights,
       max_nights: maxNights,
       months: months,
-      adults: String(appAdults),
+      adults: String(exploreAdults),
     });
     const res = await fetch(`/api/explore?${params.toString()}`);
     if (!res.ok) {
@@ -978,6 +980,7 @@ function renderExploreDeals() {
 }
 
 async function quickTrackExploreDestination(code, name, maxPrice) {
+  const exploreAdults = Math.max(1, parseInt(document.getElementById('exploreAdults')?.value || '1', 10));
   try {
     const res = await fetch('/api/targets', {
       method: 'POST',
@@ -985,6 +988,7 @@ async function quickTrackExploreDestination(code, name, maxPrice) {
       body: JSON.stringify({
         query: name || code,
         max_price: maxPrice,
+        adults: exploreAdults,
         min_nights: 2,
         max_nights: 7,
         window_months: 6,
@@ -1195,7 +1199,9 @@ function renderTargets() {
       ? `${t.date_from ? formatShortDate(t.date_from) : 'Now'} – ${t.date_to ? formatShortDate(t.date_to) : `+${t.window_months}m`}`
       : `${t.window_months}m`;
     const wkNote = t.weekends_only ? ' · Weekends' : '';
-    const typicalNote = t.typical_median ? ` · typical ~€${Number(t.typical_median).toFixed(0)}` : '';
+    const tPax = Math.max(1, parseInt(t.adults || 1, 10));
+    const paxNote = tPax > 1 ? ` · ${tPax} adults` : '';
+    const typicalNote = t.typical_median ? ` · typical ~€${Number(t.typical_median).toFixed(0)}/pp` : '';
     return `
       <div class="bg-slate-900/75 border ${t.enabled ? 'border-slate-800' : 'border-slate-900 opacity-55'} rounded-xl p-4 flex flex-col justify-between space-y-3">
         <div class="flex items-start justify-between gap-2">
@@ -1212,7 +1218,7 @@ function renderTargets() {
         </div>
 
         <p class="text-xs text-slate-300">
-          <span class="font-semibold text-emerald-400">≤ €${Number(t.max_price).toFixed(0)}</span>
+          <span class="font-semibold text-emerald-400">≤ €${Number(t.max_price).toFixed(0)}/pp</span>${escapeHtml(paxNote)}
           <span class="text-slate-600 mx-1">·</span>
           ${t.min_nights}–${t.max_nights}n
           <span class="text-slate-600 mx-1">·</span>
@@ -1463,6 +1469,7 @@ function openTargetModal(targetData = null) {
   const code = document.getElementById('targetCode');
   const name = document.getElementById('targetName');
   const price = document.getElementById('targetMaxPrice');
+  const adultsEl = document.getElementById('targetAdults');
   const minN = document.getElementById('targetMinNights');
   const maxN = document.getElementById('targetMaxNights');
   const winM = document.getElementById('targetWindowMonths');
@@ -1478,6 +1485,7 @@ function openTargetModal(targetData = null) {
     title.textContent = 'Edit Destination';
     submitBtn.textContent = 'Save';
     isEditEl.value = 'true';
+    isEditEl.dataset.prevAdults = String(targetData.adults || 1);
     code.value = targetData.destination_code;
     name.value = targetData.destination_name;
     searchInput.value = targetData.destination_name;
@@ -1491,6 +1499,7 @@ function openTargetModal(targetData = null) {
     };
     renderSelectedLocationSummary(selectedLocationMeta, true);
     price.value = targetData.max_price;
+    if (adultsEl) adultsEl.value = String(targetData.adults || 1);
     minN.value = targetData.min_nights;
     maxN.value = targetData.max_nights;
     winM.value = String(targetData.window_months);
@@ -1503,6 +1512,7 @@ function openTargetModal(targetData = null) {
     title.textContent = 'Add Destination';
     submitBtn.textContent = 'Save & Scan';
     isEditEl.value = 'false';
+    isEditEl.dataset.prevAdults = '1';
     code.value = '';
     name.value = '';
     searchInput.value = '';
@@ -1510,6 +1520,7 @@ function openTargetModal(targetData = null) {
     selectedLocationMeta = null;
     renderSelectedLocationSummary(null);
     price.value = 75;
+    if (adultsEl) adultsEl.value = '1';
     minN.value = 2;
     maxN.value = 7;
     winM.value = '6';
@@ -1531,15 +1542,19 @@ function closeTargetModal() {
 
 async function handleTargetFormSubmit(event) {
   event.preventDefault();
-  const isEdit = document.getElementById('targetIsEdit')?.value === 'true';
+  const isEditEl = document.getElementById('targetIsEdit');
+  const isEdit = isEditEl?.value === 'true';
+  const prevAdults = parseInt(isEditEl?.dataset?.prevAdults || '1', 10);
   const searchVal = document.getElementById('targetSearchInput').value.trim();
   const codeVal = document.getElementById('targetCode').value.trim().toUpperCase();
   const nameVal = document.getElementById('targetName').value.trim();
 
   const dfVal = document.getElementById('targetDateFrom')?.value || null;
   const dtVal = document.getElementById('targetDateTo')?.value || null;
+  const adultsVal = Math.max(1, Math.min(9, parseInt(document.getElementById('targetAdults')?.value || '1', 10)));
   const payload = {
     max_price: parseFloat(document.getElementById('targetMaxPrice').value),
+    adults: adultsVal,
     min_nights: parseInt(document.getElementById('targetMinNights').value, 10),
     max_nights: parseInt(document.getElementById('targetMaxNights').value, 10),
     window_months: parseInt(document.getElementById('targetWindowMonths').value, 10),
@@ -1572,7 +1587,8 @@ async function handleTargetFormSubmit(event) {
     closeTargetModal();
     await loadTargets();
 
-    if (!isEdit && saved.enabled) {
+    // Auto-scan newly added targets, OR when passenger count changed (to fetch exact live multi-seat bucket fares!)
+    if ((!isEdit || adultsVal !== prevAdults) && saved.enabled) {
       await runSingleTargetScan(saved.id, saved.destination_name, true);
     } else {
       showToast(`Updated ${saved.destination_name}`);
@@ -1652,7 +1668,6 @@ async function handleSettingsFormSubmit(event) {
   event.preventDefault();
   const payload = {
     origin: document.getElementById('settingsOrigin').value.trim(),
-    adults: parseInt(document.getElementById('settingsAdults')?.value || String(appAdults), 10),
     scan_interval_minutes: parseInt(document.getElementById('settingsInterval').value, 10),
     max_verifications_per_scan: parseInt(document.getElementById('settingsVerifCap').value, 10),
   };
@@ -1669,15 +1684,9 @@ async function handleSettingsFormSubmit(event) {
     }
     const updated = await res.json();
     const originChanged = updated.origin !== appOrigin;
-    const adultsChanged = updated.adults !== appAdults;
     syncOriginText(updated.origin);
-    syncAdultsUi(updated.adults);
     closeSettingsModal();
     await loadProviderStatus();
-    if (adultsChanged) {
-      await loadDeals();
-      if (exploreLoadedOnce) await loadExploreDeals();
-    }
     if (originChanged) {
       exploreLoadedOnce = false;
       showToast(`Origin changed to ${updated.origin}. Click Scan to refresh deals.`);

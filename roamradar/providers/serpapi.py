@@ -91,7 +91,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
             if should_close_client:
                 await client.aclose()
 
-    async def verify_deal(self, deal: FlightDeal, adults: int = 1) -> FlightDeal:
+    async def verify_deal(self, deal: FlightDeal, adults: Optional[int] = None) -> FlightDeal:
         """Verify the candidate deal on exact airports, dates, and passenger count via SerpApi."""
         if not self.api_key:
             logger.warning(
@@ -99,7 +99,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
             )
             return deal
 
-        pax = max(1, min(9, int(adults)))
+        pax = max(1, min(9, int(adults if adults is not None else getattr(deal, "adults", 1) or 1)))
         departure_id = (deal.origin_airport or deal.origin).upper()
         arrival_id = get_google_flights_arrival_id(deal.destination, deal.destination_airport)
 
@@ -201,6 +201,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                     flight_number=verified_flight_number or deal.flight_number,
                     transfers=verified_transfers,
                     return_transfers=deal.return_transfers,
+                    adults=pax,
                     price=per_person_price,
                     currency=deal.currency,
                     booking_url=payload.get("search_metadata", {}).get("google_flights_url")
@@ -230,14 +231,14 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
         trip_days: Optional[int] = None,
         date_range_start: Optional[date] = None,
         date_range_end: Optional[date] = None,
-        adults: int = 1,
+        adults: Optional[int] = None,
     ) -> List[FlightDeal]:
         """Use 1 SerpApi google_flights_calendar credit to fetch up to 60 days of live all-airline fares."""
         if not self.api_key:
             logger.warning("SERPAPI_API_KEY is missing. Cannot run Google Flights Calendar scan.")
             return []
 
-        pax = max(1, min(9, int(adults)))
+        pax = max(1, min(9, int(adults if adults is not None else getattr(target, "adults", 1) or 1)))
         today = date.today()
         start_d = date_range_start or target.date_from or (today + timedelta(days=3))
         if start_d < today:
@@ -324,6 +325,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                         airline="All Airlines (Google)",
                         transfers=0,
                         return_transfers=0,
+                        adults=pax,
                         price=price,
                         currency=settings.DEFAULT_CURRENCY.upper(),
                         is_verified=True,

@@ -371,22 +371,32 @@ def test_route_trend_and_target_date_window(client_with_test_db):
 
 
 def test_passenger_count_totals_and_booking_links(client_with_test_db):
-    # Populate deals
+    # Create a target specifically for 3 adults (independent of other targets!)
+    created = client_with_test_db.post(
+        "/api/targets",
+        json={"query": "Barcelona", "max_price": 90.0, "adults": 3, "min_nights": 2, "max_nights": 5},
+    )
+    assert created.status_code == 200
+    target = created.json()
+    assert target["adults"] == 3
+
+    # Scan just that 3-adult target + a 1-adult target (LON)
+    client_with_test_db.post(f"/api/targets/{target['id']}/scan")
     client_with_test_db.post("/api/scan")
 
-    # Switch to 3 adults via runtime settings
-    res = client_with_test_db.patch("/api/settings", json={"adults": 3})
-    assert res.status_code == 200
-    assert res.json()["adults"] == 3
+    bcn_deals = client_with_test_db.get("/api/deals?destination=BCN").json()
+    lon_deals = client_with_test_db.get("/api/deals?destination=LON").json()
+    assert len(bcn_deals) > 0 and len(lon_deals) > 0
 
-    status = client_with_test_db.get("/api/status").json()
-    assert status["adults"] == 3
+    # Barcelona deals have 3 adults & 3x total; London deals remain 1 adult!
+    d_bcn = bcn_deals[0]
+    assert d_bcn["adults"] == 3
+    assert d_bcn["total_price"] == round(d_bcn["price"] * 3, 2)
+    assert "for%203%20adults" in d_bcn["google_flights_url"]
+    if d_bcn["booking_url"] and "aviasales.com/search/" in d_bcn["booking_url"]:
+        assert d_bcn["booking_url"].endswith("3")
 
-    deals = client_with_test_db.get("/api/deals").json()
-    assert len(deals) > 0
-    d = deals[0]
-    assert d["adults"] == 3
-    assert d["total_price"] == round(d["price"] * 3, 2)
-    assert "for%203%20adults" in d["google_flights_url"]
-    if d["booking_url"] and "aviasales.com/search/" in d["booking_url"]:
-        assert d["booking_url"].endswith("3")
+    d_lon = lon_deals[0]
+    assert d_lon["adults"] == 1
+    assert d_lon["total_price"] == d_lon["price"]
+    assert "for%203%20adults" not in d_lon["google_flights_url"]

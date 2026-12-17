@@ -87,6 +87,7 @@ DEFAULT_SEARCH_TARGETS = [
 _SQLITE_COLUMN_MIGRATIONS = {
     "search_targets": [
         ("direct_only", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("adults", "INTEGER NOT NULL DEFAULT 1"),
         ("date_from", "DATE"),
         ("date_to", "DATE"),
         ("weekends_only", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -98,6 +99,7 @@ _SQLITE_COLUMN_MIGRATIONS = {
         ("return_departure_time", "VARCHAR(16)"),
         ("transfers", "INTEGER NOT NULL DEFAULT 0"),
         ("return_transfers", "INTEGER NOT NULL DEFAULT 0"),
+        ("adults", "INTEGER NOT NULL DEFAULT 1"),
         ("previous_price", "FLOAT"),
         ("lowest_price", "FLOAT"),
         ("source", "VARCHAR(30) NOT NULL DEFAULT 'unknown'"),

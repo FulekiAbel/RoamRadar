@@ -112,6 +112,7 @@ class MonitoringEngine:
                                         min_nights=rec.min_nights,
                                         max_nights=rec.max_nights,
                                         window_months=rec.window_months,
+                                        adults=int(getattr(rec, "adults", 1) or 1),
                                         date_from=getattr(rec, "date_from", None),
                                         date_to=getattr(rec, "date_to", None),
                                         weekends_only=bool(getattr(rec, "weekends_only", False)),
@@ -171,6 +172,8 @@ class MonitoringEngine:
                         matching.sort(key=lambda d: d.price)
 
                         for deal in matching:
+                            if getattr(deal, "adults", 1) != target.adults:
+                                deal = deal.model_copy(update={"adults": target.adults})
                             final_deal = deal
 
                             # Check alertability before optional verification

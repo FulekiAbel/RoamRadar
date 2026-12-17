@@ -191,7 +191,9 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
 
                             transfers = int(item.get("transfers") or 0)
                             return_transfers = int(item.get("return_transfers") or 0)
-                            gate = item.get("gate") or "Aviasales OTA"
+                            target_adults = max(1, min(9, int(getattr(target, "adults", 1) or 1)))
+                            raw_gate = item.get("gate") or "Aviasales OTA"
+                            gate = f"{raw_gate} (1-pax est.)" if target_adults > 1 else raw_gate
 
                             booking_url = (
                                 f"https://www.aviasales.com{link}"
@@ -223,6 +225,7 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
                                 flight_number=flight_number_str,
                                 transfers=transfers,
                                 return_transfers=return_transfers,
+                                adults=target_adults,
                                 price=price,
                                 currency=(item.get("currency") or self.currency).upper(),
                                 booking_url=booking_url,

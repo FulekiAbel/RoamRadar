@@ -664,6 +664,82 @@ def test_ryanair_computes_unfiltered_monthly_median_baseline():
     asyncio.run(_run())
 
 
+def test_ryanair_multi_passenger_uses_exact_seat_bucket_pricing():
+    from roamradar.providers.ryanair import RyanairDirectProvider
+
+    async def _run():
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if "/oneWayFares/BUD/STN/cheapestPerDay" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "outbound": {
+                            "fares": [
+                                {"day": "2027-01-15", "departureDate": "2027-01-15T21:30:00", "price": {"value": 17.49, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False}
+                            ]
+                        }
+                    },
+                )
+            if "/oneWayFares/STN/BUD/cheapestPerDay" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "outbound": {
+                            "fares": [
+                                {"day": "2027-01-17", "departureDate": "2027-01-17T06:25:00", "price": {"value": 17.49, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False}
+                            ]
+                        }
+                    },
+                )
+            if path.endswith("/roundTripFares"):
+                # Must pass adultPaxCount=4 and return real 4-seat bucket price (€183.44 total = €45.86/pp, NOT €34.98!)
+                assert request.url.params.get("adultPaxCount") == "4"
+                return httpx.Response(
+                    200,
+                    json={
+                        "fares": [
+                            {
+                                "outbound": {
+                                    "departureAirport": {"iataCode": "BUD"},
+                                    "arrivalAirport": {"iataCode": "STN"},
+                                    "departureDate": "2027-01-15T21:30:00",
+                                    "flightNumber": "FR3718",
+                                    "price": {"value": 91.72, "currencyCode": "EUR"},
+                                },
+                                "inbound": {
+                                    "departureAirport": {"iataCode": "STN"},
+                                    "arrivalAirport": {"iataCode": "BUD"},
+                                    "departureDate": "2027-01-17T06:25:00",
+                                    "price": {"value": 91.72, "currencyCode": "EUR"},
+                                },
+                                "summary": {"price": {"value": 183.44, "currencyCode": "EUR"}},
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+            provider = RyanairDirectProvider(client=client)
+            target = SearchTarget(
+                destination_code="STN",
+                destination_name="London Stansted",
+                max_price=60.0,
+                adults=4,
+                min_nights=2,
+                max_nights=4,
+            )
+            deals = await provider.discover_deals("BUD", target, "2027-01", "2027-01")
+
+        assert len(deals) == 1
+        assert deals[0].adults == 4
+        assert deals[0].price == 45.86
+        assert "adults=4" in (deals[0].booking_url or "")
+
+    asyncio.run(_run())
+
+
 def test_serpapi_google_flights_calendar_discovery():
     async def _run():
         def mock_handler(request: httpx.Request) -> httpx.Response:

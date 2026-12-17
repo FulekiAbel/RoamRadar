@@ -68,6 +68,7 @@ class TargetPayload(BaseModel):
     min_nights: int = Field(2, ge=0)
     max_nights: int = Field(7, ge=0)
     window_months: int = Field(6, ge=1, le=12)
+    adults: int = Field(1, ge=1, le=9)
     date_from: Optional[date] = None
     date_to: Optional[date] = None
     weekends_only: bool = False
@@ -119,6 +120,7 @@ def target_to_dict(t, monthly_baselines: Optional[List[Dict[str, Any]]] = None) 
         "min_nights": t.min_nights,
         "max_nights": t.max_nights,
         "window_months": t.window_months,
+        "adults": int(getattr(t, "adults", 1) or 1),
         "date_from": t.date_from.isoformat() if getattr(t, "date_from", None) else None,
         "date_to": t.date_to.isoformat() if getattr(t, "date_to", None) else None,
         "weekends_only": bool(getattr(t, "weekends_only", False)),
@@ -144,9 +146,9 @@ def _iso_dt(val) -> Optional[str]:
 def deal_to_dict(
     d,
     baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None,
-    adults: int = 1,
+    adults: Optional[int] = None,
 ) -> Dict[str, Any]:
-    pax = max(1, min(9, int(adults)))
+    pax = max(1, min(9, int(adults if adults is not None else getattr(d, "adults", 1) or 1)))
     orig_ap = (getattr(d, "origin_airport", None) or d.origin).upper()
     dest_ap = (getattr(d, "destination_airport", None) or d.destination).upper()
 
@@ -419,7 +421,7 @@ async def calendar_scan_target(
         )
 
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
-    adults = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
+    target_adults = int(getattr(target_orm, "adults", 1) or 1)
     target_model = SearchTarget(
         destination_code=target_orm.destination_code,
         destination_name=target_orm.destination_name,
@@ -427,6 +429,7 @@ async def calendar_scan_target(
         min_nights=target_orm.min_nights,
         max_nights=target_orm.max_nights,
         window_months=target_orm.window_months,
+        adults=target_adults,
         date_from=getattr(target_orm, "date_from", None),
         date_to=getattr(target_orm, "date_to", None),
         weekends_only=bool(getattr(target_orm, "weekends_only", False)),
@@ -438,7 +441,7 @@ async def calendar_scan_target(
         origin=origin,
         target=target_model,
         trip_days=trip_days,
-        adults=adults,
+        adults=target_adults,
     )
 
     saved_count = 0
@@ -501,11 +504,11 @@ def list_deals(
     limit: int = Query(200, ge=1, le=500),
     db: Session = Depends(get_db_session),
 ) -> List[Dict[str, Any]]:
-    """Return discovered flight deals enriched with monthly medians and passenger-adjusted totals."""
+    """Return discovered flight deals enriched with monthly medians and per-target passenger totals."""
     engine = getattr(request.app.state, "engine", None)
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
-    pax = adults if adults is not None else (getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS)
     baselines_map = get_monthly_baselines_map(db, origin=origin)
+    targets_by_id = {t.id: t for t in get_all_targets(db)}
     deals = get_deals(
         db,
         destination=destination,
@@ -516,7 +519,16 @@ def list_deals(
         include_expired=include_expired,
         limit=limit,
     )
-    return [deal_to_dict(d, baselines_map=baselines_map, adults=pax) for d in deals]
+    out = []
+    for d in deals:
+        if adults is not None:
+            pax = adults
+        elif d.target_id and d.target_id in targets_by_id:
+            pax = int(getattr(targets_by_id[d.target_id], "adults", 1) or 1)
+        else:
+            pax = int(getattr(d, "adults", 1) or 1)
+        out.append(deal_to_dict(d, baselines_map=baselines_map, adults=pax))
+    return out
 
 
 @router.patch("/api/deals/{deal_id}/pin")
@@ -530,9 +542,10 @@ def toggle_pin_deal_endpoint(
     if not updated:
         raise HTTPException(status_code=404, detail="Deal not found")
     engine = getattr(request.app.state, "engine", None)
-    pax = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
     baselines_map = get_monthly_baselines_map(db, origin=origin)
+    target = get_target_by_id(db, updated.target_id) if updated.target_id else None
+    pax = int(getattr(target, "adults", None) or getattr(updated, "adults", 1) or 1)
     return deal_to_dict(updated, baselines_map=baselines_map, adults=pax)
 
 
@@ -617,7 +630,8 @@ async def verify_deal_endpoint(
 
     try:
         old_price = float(deal_orm.price)
-        pax = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
+        target_orm = get_target_by_id(db, deal_orm.target_id) if deal_orm.target_id else None
+        pax = int(getattr(target_orm, "adults", None) or getattr(deal_orm, "adults", 1) or 1)
         if isinstance(verification_provider, SerpApiGoogleFlightsProvider):
             verified_deal = await verification_provider.verify_deal(flight_deal, adults=pax)
         else:
@@ -642,6 +656,7 @@ async def verify_deal_endpoint(
             if verified_deal.outbound_departure_time:
                 deal_orm.outbound_departure_time = verified_deal.outbound_departure_time
             deal_orm.transfers = verified_deal.transfers
+            deal_orm.adults = pax
             if verified_deal.booking_url:
                 deal_orm.booking_url = verified_deal.booking_url
             deal_orm.source = "google_flights"

@@ -51,6 +51,7 @@ def get_active_targets(db: Session) -> List[SearchTarget]:
             min_nights=r.min_nights,
             max_nights=r.max_nights,
             window_months=r.window_months,
+            adults=int(getattr(r, "adults", 1) or 1),
             date_from=getattr(r, "date_from", None),
             date_to=getattr(r, "date_to", None),
             weekends_only=bool(getattr(r, "weekends_only", False)),
@@ -79,6 +80,7 @@ def get_active_target_records(db: Session) -> List[Tuple[int, SearchTarget]]:
                 min_nights=r.min_nights,
                 max_nights=r.max_nights,
                 window_months=r.window_months,
+                adults=int(getattr(r, "adults", 1) or 1),
                 date_from=getattr(r, "date_from", None),
                 date_to=getattr(r, "date_to", None),
                 weekends_only=bool(getattr(r, "weekends_only", False)),
@@ -273,8 +275,11 @@ def save_deal(
     if existing:
         existing_rank = SOURCE_PRIORITY.get(existing.source or "unknown", 0)
         existing_fresh_ts = _as_utc(existing.verified_at or existing.price_updated_at or existing.discovered_at)
+        incoming_adults = max(1, int(getattr(deal, "adults", 1) or 1))
+        existing_adults = max(1, int(getattr(existing, "adults", 1) or 1))
         existing_is_recent_live = (
-            existing_rank > incoming_rank
+            existing_adults == incoming_adults
+            and existing_rank > incoming_rank
             and existing.is_verified
             and existing_fresh_ts is not None
             and (now - existing_fresh_ts) < timedelta(hours=12)
@@ -312,6 +317,7 @@ def save_deal(
             existing.return_departure_time = deal.return_departure_time
         existing.transfers = deal.transfers
         existing.return_transfers = deal.return_transfers
+        existing.adults = max(1, int(getattr(deal, "adults", 1) or 1))
         if deal.booking_url:
             existing.booking_url = deal.booking_url
 
@@ -362,6 +368,7 @@ def save_deal(
         flight_number=deal.flight_number,
         transfers=deal.transfers,
         return_transfers=deal.return_transfers,
+        adults=max(1, int(getattr(deal, "adults", 1) or 1)),
         price=deal.price,
         previous_price=deal.previous_price,
         lowest_price=deal.lowest_price if deal.lowest_price is not None else deal.price,

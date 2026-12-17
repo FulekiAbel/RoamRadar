@@ -287,7 +287,69 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
             month_deals = sorted(by_month[ym], key=lambda d: (d.price, d.departure_date))
             selected.extend(month_deals[: self.max_deals_per_month_per_airport])
 
-        return True, selected
+        pax = max(1, min(9, int(getattr(target, "adults", 1) or 1)))
+        if pax == 1:
+            return True, selected
+
+        # For multi-passenger targets (adults > 1), cheapestPerDay only reflects 1-seat pricing.
+        # Verify each candidate pair + each month directly via roundTripFares(adultPaxCount=pax)
+        # so we get exact live multi-seat bucket pricing and real seat availability!
+        exact_tasks = []
+        for cand in selected:
+            async def _verify_pair(c=cand):
+                async with semaphore:
+                    return await self._fetch_airport_fares(
+                        client=client,
+                        origin=origin,
+                        target=target,
+                        arrival_airport=arrival_airport,
+                        outbound_from=c.departure_date,
+                        outbound_to=c.departure_date,
+                        inbound_from=c.return_date,
+                        inbound_to=c.return_date,
+                        adults=pax,
+                    )
+
+            exact_tasks.append(_verify_pair())
+
+        # Also query each month broadly with adultPaxCount=pax so we catch cheaper dates that DO have N seats
+        for month_str in months:
+            m_start, m_end = _month_bounds(month_str, month_str)
+            outbound_from = max(m_start, today + timedelta(days=1)) if m_end >= today else m_start
+            if target.date_from:
+                outbound_from = max(outbound_from, target.date_from)
+            outbound_to = min(m_end, target.date_to) if target.date_to else m_end
+            if outbound_from > outbound_to:
+                continue
+            inbound_from = outbound_from + timedelta(days=max(0, target.min_nights))
+            inbound_to = outbound_to + timedelta(days=max(target.min_nights, target.max_nights))
+
+            async def _month_pax(of=outbound_from, ot=outbound_to, inf=inbound_from, int_=inbound_to):
+                async with semaphore:
+                    return await self._fetch_airport_fares(
+                        client=client,
+                        origin=origin,
+                        target=target,
+                        arrival_airport=arrival_airport,
+                        outbound_from=of,
+                        outbound_to=ot,
+                        inbound_from=inf,
+                        inbound_to=int_,
+                        adults=pax,
+                    )
+
+            exact_tasks.append(_month_pax())
+
+        verified_lists = await asyncio.gather(*exact_tasks, return_exceptions=True)
+        deduped_pax: Dict[Tuple, FlightDeal] = {}
+        for item in verified_lists:
+            if isinstance(item, list):
+                for d in item:
+                    key = (d.origin_airport, d.destination_airport, d.departure_date, d.return_date)
+                    if key not in deduped_pax or d.price < deduped_pax[key].price:
+                        deduped_pax[key] = d
+
+        return True, sorted(deduped_pax.values(), key=lambda d: (d.price, d.departure_date))
 
     async def _fetch_airport_fares(
         self,
@@ -299,7 +361,9 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
         outbound_to: date,
         inbound_from: date,
         inbound_to: date,
+        adults: Optional[int] = None,
     ) -> List[FlightDeal]:
+        pax = max(1, min(9, int(adults if adults is not None else getattr(target, "adults", 1) or 1)))
         params = {
             "departureAirportIataCode": origin.upper(),
             "arrivalAirportIataCode": arrival_airport.upper(),
@@ -311,7 +375,7 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
             "durationTo": max(target.min_nights, target.max_nights),
             "currency": self.currency,
             "market": self.market,
-            "adultPaxCount": 1,
+            "adultPaxCount": pax,
             "limit": self.limit_per_airport,
         }
 
@@ -331,7 +395,7 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
 
             payload = response.json()
             fares = payload.get("fares", [])
-            return self._parse_fares(origin, target, fares)
+            return self._parse_fares(origin, target, fares, adults=pax)
         except httpx.RequestError as exc:
             logger.warning(f"Network error querying Ryanair for {origin}->{arrival_airport}: {exc}")
             return []
@@ -411,6 +475,7 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
                     flight_number=str(flight_num) if flight_num else None,
                     transfers=0,
                     return_transfers=0,
+                    adults=pax,
                     price=per_person_price,
                     currency=currency,
                     booking_url=_build_ryanair_booking_url(

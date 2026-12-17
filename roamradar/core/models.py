@@ -22,6 +22,7 @@ class FlightDeal(BaseModel):
     flight_number: Optional[str] = None
     transfers: int = 0
     return_transfers: int = 0
+    adults: int = 1
     price: float
     currency: str = "EUR"
     booking_url: Optional[str] = None
@@ -49,15 +50,15 @@ class FlightDeal(BaseModel):
     @computed_field
     @property
     def google_flights_url(self) -> str:
-        """Direct deep-link to Google Flights search for this exact airport pair and dates."""
+        """Direct deep-link to Google Flights search for this exact airport pair, dates, and passengers."""
         orig = (self.origin_airport or self.origin).upper()
         dest_id = get_google_flights_arrival_id(self.destination, self.destination_airport)
-        # Google Flights query text handles single airport codes cleanest (e.g., CRL, BVA, STN)
         dest_query = dest_id.split(",")[0] if "," in dest_id else dest_id
+        pax_suffix = f"%20for%20{self.adults}%20adults" if self.adults > 1 else ""
         return (
             f"https://www.google.com/travel/flights?q=Flights%20to%20{dest_query}"
             f"%20from%20{orig}%20on%20{self.departure_date.isoformat()}"
-            f"%20through%20{self.return_date.isoformat()}"
+            f"%20through%20{self.return_date.isoformat()}{pax_suffix}"
         )
 
     @model_validator(mode="after")
@@ -91,6 +92,7 @@ class SearchTarget(BaseModel):
     min_nights: int = 2
     max_nights: int = 7
     window_months: int = 6
+    adults: int = 1
     date_from: Optional[date] = None
     date_to: Optional[date] = None
     weekends_only: bool = False
@@ -105,6 +107,8 @@ class SearchTarget(BaseModel):
             raise ValueError("max_nights must be greater than or equal to min_nights")
         if self.max_price < 0:
             raise ValueError("max_price must be non-negative")
+        if not (1 <= self.adults <= 9):
+            raise ValueError("adults must be between 1 and 9")
         if self.date_from and self.date_to and self.date_to < self.date_from:
             raise ValueError("date_to cannot be earlier than date_from")
         self.destination_code = self.destination_code.strip().upper()
