@@ -368,3 +368,25 @@ def test_route_trend_and_target_date_window(client_with_test_db):
     assert trend["destination_code"] == "VLC"
     assert "verdict" in trend
     assert "series" in trend
+
+
+def test_passenger_count_totals_and_booking_links(client_with_test_db):
+    # Populate deals
+    client_with_test_db.post("/api/scan")
+
+    # Switch to 3 adults via runtime settings
+    res = client_with_test_db.patch("/api/settings", json={"adults": 3})
+    assert res.status_code == 200
+    assert res.json()["adults"] == 3
+
+    status = client_with_test_db.get("/api/status").json()
+    assert status["adults"] == 3
+
+    deals = client_with_test_db.get("/api/deals").json()
+    assert len(deals) > 0
+    d = deals[0]
+    assert d["adults"] == 3
+    assert d["total_price"] == round(d["price"] * 3, 2)
+    assert "for%203%20adults" in d["google_flights_url"]
+    if d["booking_url"] and "aviasales.com/search/" in d["booking_url"]:
+        assert d["booking_url"].endswith("3")

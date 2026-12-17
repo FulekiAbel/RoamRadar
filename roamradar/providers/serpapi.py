@@ -91,14 +91,15 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
             if should_close_client:
                 await client.aclose()
 
-    async def verify_deal(self, deal: FlightDeal) -> FlightDeal:
-        """Verify the candidate deal on exact airports and dates via SerpApi Google Flights."""
+    async def verify_deal(self, deal: FlightDeal, adults: int = 1) -> FlightDeal:
+        """Verify the candidate deal on exact airports, dates, and passenger count via SerpApi."""
         if not self.api_key:
             logger.warning(
                 "SERPAPI_API_KEY is missing. Skipping live Google Flights verification."
             )
             return deal
 
+        pax = max(1, min(9, int(adults)))
         departure_id = (deal.origin_airport or deal.origin).upper()
         arrival_id = get_google_flights_arrival_id(deal.destination, deal.destination_airport)
 
@@ -113,6 +114,8 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
             "hl": "en",
             "api_key": self.api_key,
         }
+        if pax > 1:
+            params["adults"] = str(pax)
         # Match nonstop flights against nonstop flights for apples-to-apples pricing
         if deal.is_direct:
             params["stops"] = "1"
@@ -182,6 +185,8 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                         verified_transfers = max(0, len(legs) - 1)
 
             if min_price is not None:
+                # Google Flights returns total fare for all requested adults -> store canonical per-person fare
+                per_person_price = round(min_price / pax, 2)
                 now = datetime.now(timezone.utc)
                 return FlightDeal(
                     origin=deal.origin,
@@ -196,7 +201,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                     flight_number=verified_flight_number or deal.flight_number,
                     transfers=verified_transfers,
                     return_transfers=deal.return_transfers,
-                    price=min_price,
+                    price=per_person_price,
                     currency=deal.currency,
                     booking_url=payload.get("search_metadata", {}).get("google_flights_url")
                     or deal.booking_url,
@@ -206,7 +211,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                     price_updated_at=now,
                     status="verified",
                     previous_price=deal.price,
-                    lowest_price=min(deal.lowest_price or deal.price, min_price),
+                    lowest_price=min(deal.lowest_price or deal.price, per_person_price),
                     discovered_at=deal.discovered_at,
                 )
 
@@ -225,12 +230,14 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
         trip_days: Optional[int] = None,
         date_range_start: Optional[date] = None,
         date_range_end: Optional[date] = None,
+        adults: int = 1,
     ) -> List[FlightDeal]:
         """Use 1 SerpApi google_flights_calendar credit to fetch up to 60 days of live all-airline fares."""
         if not self.api_key:
             logger.warning("SERPAPI_API_KEY is missing. Cannot run Google Flights Calendar scan.")
             return []
 
+        pax = max(1, min(9, int(adults)))
         today = date.today()
         start_d = date_range_start or target.date_from or (today + timedelta(days=3))
         if start_d < today:
@@ -261,6 +268,8 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
             "hl": "en",
             "api_key": self.api_key,
         }
+        if pax > 1:
+            params["adults"] = str(pax)
         if target.direct_only:
             params["stops"] = "1"
 
@@ -299,7 +308,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
 
                     dep_d = date.fromisoformat(str(dep_str)[:10])
                     ret_d = date.fromisoformat(str(ret_str)[:10])
-                    price = round(float(raw_price), 2)
+                    price = round(float(raw_price) / pax, 2)
                     if price <= 0 or ret_d < dep_d:
                         continue
 

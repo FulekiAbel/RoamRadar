@@ -2,6 +2,8 @@
 
 from datetime import date, datetime, timezone
 from pathlib import Path
+import re
+import statistics
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -10,7 +12,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from roamradar.config import settings
-import statistics
 from roamradar.core.airports import (
     get_airport_label,
     get_google_flights_arrival_id,
@@ -76,8 +77,25 @@ class TargetPayload(BaseModel):
 
 class SettingsUpdatePayload(BaseModel):
     origin: Optional[str] = Field(None, min_length=2, max_length=80)
+    adults: Optional[int] = Field(None, ge=1, le=9)
     scan_interval_minutes: Optional[int] = Field(None, ge=15, le=1440)
     max_verifications_per_scan: Optional[int] = Field(None, ge=1, le=50)
+
+
+def _rewrite_booking_url_adults(url: Optional[str], adults: int) -> Optional[str]:
+    """Adjust Ryanair and Aviasales booking URLs so the selected passenger count is pre-filled."""
+    if not url:
+        return url
+    pax = max(1, min(9, int(adults)))
+    if "ryanair.com" in url:
+        if "adults=" in url:
+            return re.sub(r"adults=\d+", f"adults={pax}", url)
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}adults={pax}"
+    if "aviasales.com/search/" in url:
+        # Format: /search/BUD1501BRU18011?... -> trailing digit before ? is adult count
+        return re.sub(r"(/search/[A-Z]{3}\d{4}[A-Z]{3}\d{4})\d", rf"\g<1>{pax}", url)
+    return url
 
 
 def target_to_dict(t, monthly_baselines: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -123,7 +141,12 @@ def _iso_dt(val) -> Optional[str]:
     return str(val)
 
 
-def deal_to_dict(d, baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None) -> Dict[str, Any]:
+def deal_to_dict(
+    d,
+    baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None,
+    adults: int = 1,
+) -> Dict[str, Any]:
+    pax = max(1, min(9, int(adults)))
     orig_ap = (getattr(d, "origin_airport", None) or d.origin).upper()
     dest_ap = (getattr(d, "destination_airport", None) or d.destination).upper()
 
@@ -140,9 +163,10 @@ def deal_to_dict(d, baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None)
 
     google_dest = get_google_flights_arrival_id(d.destination, dest_ap)
     google_query_dest = google_dest.split(",")[0] if "," in google_dest else google_dest
+    pax_suffix = f"%20for%20{pax}%20adults" if pax > 1 else ""
     google_url = (
         f"https://www.google.com/travel/flights?q=Flights%20to%20{google_query_dest}"
-        f"%20from%20{orig_ap}%20on%20{dep_str}%20through%20{ret_str}"
+        f"%20from%20{orig_ap}%20on%20{dep_str}%20through%20{ret_str}{pax_suffix}"
     )
 
     transfers = int(getattr(d, "transfers", 0) or 0)
@@ -171,6 +195,9 @@ def deal_to_dict(d, baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None)
                     ((float(d.price) - typical_month_price) / typical_month_price) * 100
                 )
 
+    per_person = float(d.price)
+    total_price = round(per_person * pax, 2)
+
     return {
         "id": getattr(d, "id", None),
         "target_id": getattr(d, "target_id", None),
@@ -191,15 +218,18 @@ def deal_to_dict(d, baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None)
         "transfers": transfers,
         "return_transfers": return_transfers,
         "is_direct": transfers == 0 and return_transfers == 0,
-        "price": float(d.price),
+        "adults": pax,
+        "price": per_person,
+        "total_price": total_price,
         "previous_price": float(prev_price) if prev_price is not None else None,
-        "lowest_price": float(lowest_price) if lowest_price is not None else float(d.price),
+        "lowest_price": float(lowest_price) if lowest_price is not None else per_person,
         "price_change": price_change,
         "typical_month_price": typical_month_price,
+        "typical_total_price": round(typical_month_price * pax, 2) if typical_month_price is not None else None,
         "vs_typical_pct": vs_typical_pct,
         "typical_sample_count": typical_sample_count,
         "currency": d.currency,
-        "booking_url": d.booking_url,
+        "booking_url": _rewrite_booking_url_adults(d.booking_url, pax),
         "google_flights_url": google_url,
         "is_verified": bool(d.is_verified),
         "is_pinned": bool(getattr(d, "is_pinned", False)),
@@ -230,11 +260,13 @@ async def dashboard_view(request: Request):
     """Render the primary single-page RoamRadar dashboard."""
     engine = getattr(request.app.state, "engine", None)
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    adults = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
     return templates.TemplateResponse(
         request=request,
         name="index.html",
         context={
             "origin": origin,
+            "adults": adults,
             "max_verifications_per_scan": settings.MAX_VERIFICATIONS_PER_SCAN,
         },
     )
@@ -387,6 +419,7 @@ async def calendar_scan_target(
         )
 
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    adults = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
     target_model = SearchTarget(
         destination_code=target_orm.destination_code,
         destination_name=target_orm.destination_name,
@@ -405,6 +438,7 @@ async def calendar_scan_target(
         origin=origin,
         target=target_model,
         trip_days=trip_days,
+        adults=adults,
     )
 
     saved_count = 0
@@ -463,12 +497,14 @@ def list_deals(
     pinned_only: bool = False,
     source: Optional[str] = None,
     include_expired: bool = False,
+    adults: Optional[int] = Query(None, ge=1, le=9),
     limit: int = Query(200, ge=1, le=500),
     db: Session = Depends(get_db_session),
 ) -> List[Dict[str, Any]]:
-    """Return discovered flight deals enriched with unfiltered monthly median baselines."""
+    """Return discovered flight deals enriched with monthly medians and passenger-adjusted totals."""
     engine = getattr(request.app.state, "engine", None)
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    pax = adults if adults is not None else (getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS)
     baselines_map = get_monthly_baselines_map(db, origin=origin)
     deals = get_deals(
         db,
@@ -480,19 +516,24 @@ def list_deals(
         include_expired=include_expired,
         limit=limit,
     )
-    return [deal_to_dict(d, baselines_map=baselines_map) for d in deals]
+    return [deal_to_dict(d, baselines_map=baselines_map, adults=pax) for d in deals]
 
 
 @router.patch("/api/deals/{deal_id}/pin")
 def toggle_pin_deal_endpoint(
     deal_id: int,
+    request: Request,
     db: Session = Depends(get_db_session),
 ) -> Dict[str, Any]:
     """Pin or unpin a specific flight deal to the user's watchlist."""
     updated = toggle_deal_pinned(db, deal_id)
     if not updated:
         raise HTTPException(status_code=404, detail="Deal not found")
-    return deal_to_dict(updated)
+    engine = getattr(request.app.state, "engine", None)
+    pax = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    baselines_map = get_monthly_baselines_map(db, origin=origin)
+    return deal_to_dict(updated, baselines_map=baselines_map, adults=pax)
 
 
 @router.get("/api/deals/{deal_id}/history")
@@ -576,7 +617,11 @@ async def verify_deal_endpoint(
 
     try:
         old_price = float(deal_orm.price)
-        verified_deal = await verification_provider.verify_deal(flight_deal)
+        pax = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
+        if isinstance(verification_provider, SerpApiGoogleFlightsProvider):
+            verified_deal = await verification_provider.verify_deal(flight_deal, adults=pax)
+        else:
+            verified_deal = await verification_provider.verify_deal(flight_deal)
         now = datetime.now(timezone.utc)
 
         if verified_deal.is_verified:
@@ -630,7 +675,7 @@ async def verify_deal_endpoint(
                 force=True,
             )
 
-            deal_dict = deal_to_dict(deal_orm)
+            deal_dict = deal_to_dict(deal_orm, adults=pax)
             deal_dict["old_price"] = old_price
             deal_dict["status_label"] = status_label
 
@@ -667,6 +712,7 @@ async def explore_anywhere(
     min_nights: int = Query(2, ge=1, le=30),
     max_nights: int = Query(7, ge=1, le=30),
     months: int = Query(3, ge=1, le=6),
+    adults: Optional[int] = Query(None, ge=1, le=9),
     limit: int = Query(20, ge=1, le=20),
 ) -> Dict[str, Any]:
     """Explore cheapest live direct Ryanair round-trips from origin to anywhere in Europe."""
@@ -675,6 +721,7 @@ async def explore_anywhere(
 
     engine = getattr(request.app.state, "engine", None)
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    pax = adults if adults is not None else (getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS)
 
     provider = RyanairDirectProvider(currency=settings.DEFAULT_CURRENCY)
     deals = await provider.discover_anywhere(
@@ -684,13 +731,15 @@ async def explore_anywhere(
         max_nights=max_nights,
         months_ahead=months,
         limit=limit,
+        adults=pax,
     )
     deals.sort(key=lambda d: (d.price, d.departure_date))
     return {
         "origin": origin,
+        "adults": pax,
         "source": "ryanair_direct",
         "count": len(deals),
-        "deals": [deal_to_dict(d) for d in deals],
+        "deals": [deal_to_dict(d, adults=pax) for d in deals],
     }
 
 
@@ -728,6 +777,7 @@ def get_status(request: Request) -> Dict[str, Any]:
 
     has_live_discovery = len(sources) > 0
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    adults = getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS
     max_verif = getattr(engine, "max_verifications_per_scan", settings.MAX_VERIFICATIONS_PER_SCAN) if engine else settings.MAX_VERIFICATIONS_PER_SCAN
     interval_min = getattr(scheduler, "interval_minutes", settings.SCAN_INTERVAL_MINUTES) if scheduler else settings.SCAN_INTERVAL_MINUTES
 
@@ -737,6 +787,7 @@ def get_status(request: Request) -> Dict[str, Any]:
         "verification_mode": "live" if bool(settings.SERPAPI_API_KEY) else "mock",
         "origin": origin,
         "origin_label": get_airport_label(origin),
+        "adults": adults,
         "currency": settings.DEFAULT_CURRENCY,
         "max_verifications_per_scan": max_verif,
         "is_scanning": bool(engine and engine.is_scanning),
@@ -803,6 +854,12 @@ def get_runtime_settings(
     origin = get_app_setting(db, "origin") or (
         getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
     )
+    adults_raw = get_app_setting(db, "adults")
+    adults = (
+        int(adults_raw)
+        if adults_raw and adults_raw.isdigit()
+        else (getattr(engine, "adults", settings.DEFAULT_ADULTS) if engine else settings.DEFAULT_ADULTS)
+    )
     interval_raw = get_app_setting(db, "scan_interval_minutes")
     interval_min = (
         int(interval_raw)
@@ -819,6 +876,7 @@ def get_runtime_settings(
     return {
         "origin": origin,
         "origin_label": get_airport_label(origin),
+        "adults": adults,
         "currency": settings.DEFAULT_CURRENCY,
         "scan_interval_minutes": interval_min,
         "max_verifications_per_scan": verif_cap,
@@ -834,14 +892,13 @@ def update_runtime_settings(
     request: Request,
     db: Session = Depends(get_db_session),
 ) -> Dict[str, Any]:
-    """Update local origin airport, scan interval, and verification cap without restarting."""
+    """Update local origin airport, passenger count, scan interval, and verification cap without restarting."""
     engine = getattr(request.app.state, "engine", None)
     scheduler = getattr(request.app.state, "scheduler", None)
 
     if payload.origin is not None:
         resolved = resolve_location_input(query=payload.origin)
         if not resolved or resolved.get("kind") == "country":
-            # Allow raw 3-letter airport code if typed directly
             raw = payload.origin.strip().upper()
             if len(raw) == 3 and raw.isalpha():
                 new_origin = raw
@@ -857,6 +914,11 @@ def update_runtime_settings(
         set_app_setting(db, "origin", new_origin)
         if engine is not None:
             engine.origin = new_origin
+
+    if payload.adults is not None:
+        set_app_setting(db, "adults", str(payload.adults))
+        if engine is not None:
+            engine.adults = payload.adults
 
     if payload.scan_interval_minutes is not None:
         set_app_setting(db, "scan_interval_minutes", str(payload.scan_interval_minutes))

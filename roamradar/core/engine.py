@@ -46,6 +46,7 @@ class MonitoringEngine:
         verification_provider: Optional[FlightVerificationProvider] = None,
         notifier: Optional[Any] = None,
         origin: Optional[str] = None,
+        adults: Optional[int] = None,
         max_verifications_per_scan: Optional[int] = None,
     ):
         self.session_factory = db_session_factory
@@ -53,6 +54,7 @@ class MonitoringEngine:
         self.verification_provider = verification_provider
         self.notifier = notifier
         self.origin = (origin or settings.DEFAULT_ORIGIN or "BUD").upper()
+        self.adults = max(1, min(9, int(adults if adults is not None else settings.DEFAULT_ADULTS)))
         self.max_verifications_per_scan = (
             settings.MAX_VERIFICATIONS_PER_SCAN
             if max_verifications_per_scan is None

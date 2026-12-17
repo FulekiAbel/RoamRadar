@@ -71,12 +71,14 @@ async def lifespan(app: FastAPI):
     else:
         verification_provider = MockFlightProvider()
 
-    # 4. Load persisted local user preferences (origin, scan interval, verification cap)
+    # 4. Load persisted local user preferences (origin, adults, scan interval, verification cap)
     with SessionLocal() as db:
         saved_origin = get_app_setting(db, "origin") or settings.DEFAULT_ORIGIN
+        saved_adults_raw = get_app_setting(db, "adults")
         saved_interval_raw = get_app_setting(db, "scan_interval_minutes")
         saved_cap_raw = get_app_setting(db, "max_verifications_per_scan")
 
+    saved_adults = int(saved_adults_raw) if saved_adults_raw and saved_adults_raw.isdigit() else settings.DEFAULT_ADULTS
     scan_interval = int(saved_interval_raw) if saved_interval_raw and saved_interval_raw.isdigit() else settings.SCAN_INTERVAL_MINUTES
     verif_cap = int(saved_cap_raw) if saved_cap_raw and saved_cap_raw.isdigit() else settings.MAX_VERIFICATIONS_PER_SCAN
 
@@ -88,6 +90,7 @@ async def lifespan(app: FastAPI):
             verification_provider=verification_provider,
             notifier=notifier,
             origin=saved_origin,
+            adults=saved_adults,
             max_verifications_per_scan=verif_cap,
         )
 

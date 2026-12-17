@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     # Flight search & accuracy defaults
     DEFAULT_ORIGIN: str = "BUD"
     DEFAULT_CURRENCY: str = "EUR"
+    DEFAULT_ADULTS: int = 1
     ENABLE_RYANAIR_DIRECT: bool = True
     DIRECT_FLIGHTS_ONLY: bool = True
     MAX_CACHE_AGE_DAYS: int = 2

@@ -40,11 +40,13 @@ def _build_ryanair_booking_url(
     destination_airport: str,
     departure_date: date,
     return_date: date,
+    adults: int = 1,
 ) -> str:
-    """Build a direct Ryanair flight selection deep-link."""
+    """Build a direct Ryanair flight selection deep-link for N adult passengers."""
+    pax = max(1, min(9, int(adults)))
     return (
         "https://www.ryanair.com/gb/en/trip/flights/select"
-        f"?adults=1&teens=0&children=0&infants=0"
+        f"?adults={pax}&teens=0&children=0&infants=0"
         f"&dateOut={departure_date.isoformat()}"
         f"&dateIn={return_date.isoformat()}"
         f"&isConnectedFlight=false&isReturn=true"
@@ -338,8 +340,9 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
             return []
 
     def _parse_fares(
-        self, origin: str, target: Optional[SearchTarget], fares: list
+        self, origin: str, target: Optional[SearchTarget], fares: list, adults: int = 1
     ) -> List[FlightDeal]:
+        pax = max(1, min(9, int(adults)))
         deals: List[FlightDeal] = []
         for fare in fares:
             try:
@@ -363,15 +366,18 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
                 in_price = (inbound.get("price") or {}).get("value")
 
                 if summary_price.get("value") is not None:
-                    total_price = round(float(summary_price["value"]), 2)
+                    raw_total = float(summary_price["value"])
                     currency = (summary_price.get("currencyCode") or self.currency).upper()
                 elif out_price is not None and in_price is not None:
-                    total_price = round(float(out_price) + float(in_price), 2)
+                    raw_total = float(out_price) + float(in_price)
                     currency = (
                         (outbound.get("price") or {}).get("currencyCode") or self.currency
                     ).upper()
                 else:
                     continue
+
+                # Ryanair roundTripFares returns total across adultPaxCount -> normalize to per-person fare
+                per_person_price = round(raw_total / pax, 2)
 
                 orig_ap = (
                     (outbound.get("departureAirport") or {}).get("iataCode") or origin
@@ -405,10 +411,10 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
                     flight_number=str(flight_num) if flight_num else None,
                     transfers=0,
                     return_transfers=0,
-                    price=total_price,
+                    price=per_person_price,
                     currency=currency,
                     booking_url=_build_ryanair_booking_url(
-                        orig_ap, dest_ap, dep_date, ret_date
+                        orig_ap, dest_ap, dep_date, ret_date, adults=pax
                     ),
                     is_verified=True,
                     source="ryanair_direct",
@@ -524,8 +530,10 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
         max_nights: int = 7,
         months_ahead: int = 3,
         limit: int = 20,
+        adults: int = 1,
     ) -> List[FlightDeal]:
         """Explore cheapest live Ryanair round-trip flights from origin to any destination."""
+        pax = max(1, min(9, int(adults)))
         today = date.today()
         outbound_from = today + timedelta(days=1)
         outbound_to = today + timedelta(days=30 * max(1, months_ahead))
@@ -543,7 +551,7 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
             "durationTo": max(min_nights, max_nights),
             "currency": self.currency,
             "market": self.market,
-            "adultPaxCount": 1,
+            "adultPaxCount": pax,
             "limit": safe_limit,
         }
 
@@ -560,7 +568,7 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
             if response.status_code != 200:
                 return []
             payload = response.json()
-            deals = self._parse_fares(origin, None, payload.get("fares", []))
+            deals = self._parse_fares(origin, None, payload.get("fares", []), adults=pax)
             return [
                 d
                 for d in deals

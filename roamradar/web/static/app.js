@@ -12,6 +12,7 @@ let lastSeenPricesById = {};
 let selectedDestination = ''; // '' = all, '__PINNED__' = saved watchlist, or target destination_code
 let selectedMonth = '';       // '' = any month, or 'YYYY-MM'
 let appOrigin = document.body?.dataset?.origin || 'BUD';
+let appAdults = Math.max(1, parseInt(document.body?.dataset?.adults || '1', 10) || 1);
 
 let locationSuggestionsCache = [];
 let activeSuggestionIndex = -1;
@@ -320,6 +321,34 @@ function setScanningState(isScanning, message = 'Scanning live flights...') {
   if (text) text.textContent = isScanning ? 'Scanning...' : 'Scan';
 }
 
+function syncAdultsUi(adults) {
+  appAdults = Math.max(1, Math.min(9, parseInt(adults, 10) || 1));
+  const sel = document.getElementById('headerAdultsSelect');
+  if (sel) sel.value = String(appAdults);
+  const settingsInp = document.getElementById('settingsAdults');
+  if (settingsInp) settingsInp.value = String(appAdults);
+}
+
+async function onAdultsChanged(val) {
+  const newAdults = Math.max(1, Math.min(9, parseInt(val, 10) || 1));
+  syncAdultsUi(newAdults);
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adults: newAdults }),
+    });
+    if (!res.ok) throw new Error('Could not update passenger count');
+    await loadDeals();
+    if (exploreLoadedOnce) {
+      await loadExploreDeals();
+    }
+    showToast(`Showing total prices & links for ${newAdults} ${newAdults === 1 ? 'adult' : 'adults'}`);
+  } catch (err) {
+    showToast(err.message || 'Failed to update travelers', true);
+  }
+}
+
 async function loadProviderStatus() {
   try {
     const res = await fetch('/api/status');
@@ -327,6 +356,7 @@ async function loadProviderStatus() {
     const data = await res.json();
 
     if (data.origin) syncOriginText(data.origin);
+    if (data.adults) syncAdultsUi(data.adults);
 
     const demoBadge = document.getElementById('demoModeBadge');
     if (demoBadge) {
@@ -603,29 +633,39 @@ function renderDealCard(deal, options = {}) {
     : '';
   const weekend = isWeekendTrip(deal.departure_date, deal.return_date, deal.duration_nights);
 
-  // Price block: bold price + optional drop/jump delta
+  // Price block: bold total price for N adults (+ subtle per-person breakdown when adults > 1)
+  const pax = deal.adults || appAdults || 1;
+  const displayPrice = deal.total_price != null ? Number(deal.total_price) : Number(deal.price) * pax;
+  const perPersonPrice = Number(deal.price);
+  const perPersonNote = pax > 1
+    ? `<div class="text-[10px] text-slate-500">€${perPersonPrice.toFixed(2)} / person</div>`
+    : '';
+
   let priceHtml = '';
   if (isPriceIncreased) {
-    const oldP = deal.old_price || deal.previous_price || deal.price;
+    const oldP = (deal.old_price || deal.previous_price || deal.price) * pax;
     priceHtml = `
       <div class="flex items-baseline justify-end gap-1.5">
         <span class="line-through text-slate-500 text-xs">€${Number(oldP).toFixed(0)}</span>
-        <span class="text-rose-400 font-bold text-lg">€${Number(deal.price).toFixed(2)}</span>
+        <span class="text-rose-400 font-bold text-lg">€${displayPrice.toFixed(2)}</span>
       </div>
+      ${perPersonNote}
     `;
   } else {
     const priceColor = deal.is_verified ? 'text-emerald-400' : 'text-white';
     let delta = '';
     if (deal.price_change !== null && deal.price_change !== undefined && Math.abs(deal.price_change) >= 1.0) {
+      const totalDelta = Math.abs(deal.price_change * pax);
       delta = deal.price_change < 0
-        ? `<span class="text-[10px] font-semibold text-emerald-400">↓€${Math.abs(deal.price_change).toFixed(0)}</span>`
-        : `<span class="text-[10px] font-semibold text-rose-400">↑€${deal.price_change.toFixed(0)}</span>`;
+        ? `<span class="text-[10px] font-semibold text-emerald-400">↓€${totalDelta.toFixed(0)}</span>`
+        : `<span class="text-[10px] font-semibold text-rose-400">↑€${totalDelta.toFixed(0)}</span>`;
     }
     priceHtml = `
       <div class="flex items-baseline justify-end gap-1.5">
         ${delta}
-        <span class="text-lg font-extrabold ${priceColor}">€${Number(deal.price).toFixed(2)}</span>
+        <span class="text-lg font-extrabold ${priceColor}">€${displayPrice.toFixed(2)}</span>
       </div>
+      ${perPersonNote}
     `;
   }
 
@@ -811,7 +851,7 @@ function renderDeals() {
     const flag = getDestinationFlag(destCode);
     const verifiedDeals = deals.filter(d => d.is_verified);
     const bestPool = verifiedDeals.length > 0 ? verifiedDeals : deals;
-    const cheapestPrice = Math.min(...bestPool.map(d => d.price));
+    const cheapestPrice = Math.min(...bestPool.map(d => d.price)) * appAdults;
     const countryHint = target?.kind === 'country' && target?.cities_summary
       ? `<span class="text-xs text-slate-500 font-normal">· ${escapeHtml(target.cities_summary)}</span>`
       : '';
@@ -826,8 +866,10 @@ function renderDeals() {
         typicalLabel = `${formatMonthLabel(selectedMonth).split(' ')[0]} median`;
       }
     }
-    const typicalBadge = typicalPrice
-      ? `<span class="text-xs text-slate-400" title="Unfiltered monthly median round-trip fare across all available dates">· ${escapeHtml(typicalLabel)} ~€${Number(typicalPrice).toFixed(0)}</span>`
+    const typicalTotal = typicalPrice ? typicalPrice * appAdults : null;
+    const paxTag = appAdults > 1 ? ` (${appAdults} adults)` : '';
+    const typicalBadge = typicalTotal
+      ? `<span class="text-xs text-slate-400" title="Unfiltered monthly median round-trip fare for ${appAdults} ${appAdults === 1 ? 'adult' : 'adults'}">· ${escapeHtml(typicalLabel)} ~€${Number(typicalTotal).toFixed(0)}</span>`
       : '';
 
     html += `
@@ -837,7 +879,7 @@ function renderDeals() {
             <span class="text-base">${flag}</span>
             <h2 class="text-sm font-bold text-white">${escapeHtml(destName)}</h2>
             ${countryHint}
-            <span class="text-xs font-semibold text-emerald-400">from €${cheapestPrice.toFixed(2)}</span>
+            <span class="text-xs font-semibold text-emerald-400">from €${cheapestPrice.toFixed(2)}${escapeHtml(paxTag)}</span>
             ${typicalBadge}
             <button onclick="openRouteTrend('${escapeHtml(destCode)}')" class="text-[11px] text-slate-400 hover:text-cyan-300 transition inline-flex items-center gap-1" title="View monthly medians &amp; 30-day route price trend">
               <i class="fa-solid fa-chart-area text-[10px]"></i>
@@ -895,6 +937,7 @@ async function loadExploreDeals() {
       min_nights: minNights,
       max_nights: maxNights,
       months: months,
+      adults: String(appAdults),
     });
     const res = await fetch(`/api/explore?${params.toString()}`);
     if (!res.ok) {
@@ -1555,6 +1598,8 @@ async function openSettingsModal() {
     const data = await res.json();
 
     document.getElementById('settingsOrigin').value = data.origin || appOrigin;
+    const settingsAdultsEl = document.getElementById('settingsAdults');
+    if (settingsAdultsEl) settingsAdultsEl.value = String(data.adults || appAdults);
     document.getElementById('settingsInterval').value = String(data.scan_interval_minutes || 360);
     document.getElementById('settingsVerifCap').value = data.max_verifications_per_scan || 5;
 
@@ -1607,6 +1652,7 @@ async function handleSettingsFormSubmit(event) {
   event.preventDefault();
   const payload = {
     origin: document.getElementById('settingsOrigin').value.trim(),
+    adults: parseInt(document.getElementById('settingsAdults')?.value || String(appAdults), 10),
     scan_interval_minutes: parseInt(document.getElementById('settingsInterval').value, 10),
     max_verifications_per_scan: parseInt(document.getElementById('settingsVerifCap').value, 10),
   };
@@ -1623,9 +1669,15 @@ async function handleSettingsFormSubmit(event) {
     }
     const updated = await res.json();
     const originChanged = updated.origin !== appOrigin;
+    const adultsChanged = updated.adults !== appAdults;
     syncOriginText(updated.origin);
+    syncAdultsUi(updated.adults);
     closeSettingsModal();
     await loadProviderStatus();
+    if (adultsChanged) {
+      await loadDeals();
+      if (exploreLoadedOnce) await loadExploreDeals();
+    }
     if (originChanged) {
       exploreLoadedOnce = false;
       showToast(`Origin changed to ${updated.origin}. Click Scan to refresh deals.`);
