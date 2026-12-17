@@ -646,6 +646,10 @@ function renderDealCard(deal, options = {}) {
   const stopsNote = !deal.is_direct ? ` · <span class="text-amber-300">${Math.max(deal.transfers || 0, deal.return_transfers || 0)} stop</span>` : '';
   const timeNote = deal.outbound_departure_time ? ` · ${escapeHtml(deal.outbound_departure_time)}` : '';
   const lowNote = showBestLow ? ` · Low €${Number(deal.lowest_price).toFixed(0)}` : '';
+  const belowTypicalNote =
+    deal.typical_month_price && deal.vs_typical_pct !== null && deal.vs_typical_pct <= -15
+      ? ` · <span class="text-emerald-400/85" title="Typical ${escapeHtml(formatMonthLabel((deal.departure_date || '').slice(0, 7)))} median for ${escapeHtml(origAp)}→${escapeHtml(destAp)} is ~€${Number(deal.typical_month_price).toFixed(0)} (${deal.typical_sample_count || 0} trips)">${Math.abs(deal.vs_typical_pct)}% below typical</span>`
+      : '';
 
   const depFormatted = formatShortDate(deal.departure_date);
   const retFormatted = formatShortDate(deal.return_date);
@@ -721,7 +725,7 @@ function renderDealCard(deal, options = {}) {
           </div>
         </div>
         <p class="text-[11px] text-slate-500 truncate">
-          ${escapeHtml(deal.airline)}${timeNote}${stopsNote}${lowNote}
+          ${escapeHtml(deal.airline)}${timeNote}${stopsNote}${belowTypicalNote}${lowNote}
         </p>
       </div>
 
@@ -812,6 +816,20 @@ function renderDeals() {
       ? `<span class="text-xs text-slate-500 font-normal">· ${escapeHtml(target.cities_summary)}</span>`
       : '';
 
+    // Pick season-matched monthly median when a month filter is active, otherwise overall median across months
+    let typicalPrice = target?.typical_median ?? null;
+    let typicalLabel = 'typical';
+    if (selectedMonth && Array.isArray(target?.monthly_baselines)) {
+      const mEntry = target.monthly_baselines.find(b => b.month === selectedMonth);
+      if (mEntry) {
+        typicalPrice = mEntry.median_price;
+        typicalLabel = `${formatMonthLabel(selectedMonth).split(' ')[0]} median`;
+      }
+    }
+    const typicalBadge = typicalPrice
+      ? `<span class="text-xs text-slate-400" title="Unfiltered monthly median round-trip fare across all available dates">· ${escapeHtml(typicalLabel)} ~€${Number(typicalPrice).toFixed(0)}</span>`
+      : '';
+
     html += `
       <div class="space-y-3">
         <div class="flex items-baseline justify-between gap-2 border-b border-slate-800/70 pb-2">
@@ -820,7 +838,8 @@ function renderDeals() {
             <h2 class="text-sm font-bold text-white">${escapeHtml(destName)}</h2>
             ${countryHint}
             <span class="text-xs font-semibold text-emerald-400">from €${cheapestPrice.toFixed(2)}</span>
-            <button onclick="openRouteTrend('${escapeHtml(destCode)}')" class="text-[11px] text-slate-400 hover:text-cyan-300 transition inline-flex items-center gap-1" title="View 30-day route price trend">
+            ${typicalBadge}
+            <button onclick="openRouteTrend('${escapeHtml(destCode)}')" class="text-[11px] text-slate-400 hover:text-cyan-300 transition inline-flex items-center gap-1" title="View monthly medians &amp; 30-day route price trend">
               <i class="fa-solid fa-chart-area text-[10px]"></i>
               <span>Trend</span>
             </button>
@@ -1049,19 +1068,36 @@ async function openRouteTrend(destCode) {
     if (!res.ok) throw new Error('Failed to load route trend');
     const data = await res.json();
     const series = data.series || [];
+    const baselines = data.monthly_baselines || [];
 
     const bestTxt = data.current_best != null ? `Now €${Number(data.current_best).toFixed(2)}` : 'No active deals';
-    const avgTxt = data.avg_price != null ? `30d avg €${Number(data.avg_price).toFixed(2)}` : '';
-    subtitle.textContent = [data.verdict, bestTxt, avgTxt].filter(Boolean).join(' · ');
+    subtitle.textContent = [data.verdict, bestTxt].filter(Boolean).join(' · ');
 
-    const sparkInput = series.map(s => ({
-      price: s.verified_min ?? s.min_price,
-      is_verified: s.verified_min != null,
-    }));
-    chartBox.innerHTML = renderPriceSparkline(sparkInput);
+    // Prefer plotting monthly medians across the year when we have multiple months, else daily scan series
+    if (baselines.length >= 2) {
+      const sparkInput = baselines.map(b => ({
+        price: b.median_price,
+        is_verified: true,
+      }));
+      chartBox.innerHTML = `<p class="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Typical Monthly Median (${escapeHtml(formatMonthLabel(baselines[0].month))} – ${escapeHtml(formatMonthLabel(baselines[baselines.length - 1].month))})</p>` + renderPriceSparkline(sparkInput);
+    } else {
+      const sparkInput = series.map(s => ({
+        price: s.verified_min ?? s.min_price,
+        is_verified: s.verified_min != null,
+      }));
+      chartBox.innerHTML = renderPriceSparkline(sparkInput);
+    }
 
-    if (series.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="3" class="px-3 py-4 text-center text-slate-500">No route snapshots recorded yet.</td></tr>';
+    if (baselines.length > 0) {
+      tbody.innerHTML = baselines.map(b => `
+        <tr>
+          <td class="px-3 py-2 text-slate-200 font-medium">${escapeHtml(formatMonthLabel(b.month))}</td>
+          <td class="px-3 py-2 text-slate-400">Lowest €${Number(b.min_price).toFixed(2)} (${b.sample_count} trips)</td>
+          <td class="px-3 py-2 text-right font-semibold text-cyan-300">~€${Number(b.median_price).toFixed(0)}</td>
+        </tr>
+      `).join('');
+    } else if (series.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="3" class="px-3 py-4 text-center text-slate-500">No route baseline recorded yet. Run a scan to compute monthly medians.</td></tr>';
     } else {
       tbody.innerHTML = [...series].reverse().map(s => `
         <tr>
@@ -1116,6 +1152,7 @@ function renderTargets() {
       ? `${t.date_from ? formatShortDate(t.date_from) : 'Now'} – ${t.date_to ? formatShortDate(t.date_to) : `+${t.window_months}m`}`
       : `${t.window_months}m`;
     const wkNote = t.weekends_only ? ' · Weekends' : '';
+    const typicalNote = t.typical_median ? ` · typical ~€${Number(t.typical_median).toFixed(0)}` : '';
     return `
       <div class="bg-slate-900/75 border ${t.enabled ? 'border-slate-800' : 'border-slate-900 opacity-55'} rounded-xl p-4 flex flex-col justify-between space-y-3">
         <div class="flex items-start justify-between gap-2">
@@ -1124,7 +1161,7 @@ function renderTargets() {
               <span>${t.flag || '✈️'}</span>
               <span class="text-sm font-bold text-white truncate">${escapeHtml(t.destination_name)}</span>
             </div>
-            <p class="text-[11px] text-slate-500 mt-0.5 truncate">${escapeHtml(sub)}</p>
+            <p class="text-[11px] text-slate-500 mt-0.5 truncate">${escapeHtml(sub)}${escapeHtml(typicalNote)}</p>
           </div>
           <button onclick="toggleTarget(${t.id})" class="${t.enabled ? 'text-cyan-400' : 'text-slate-600'} hover:text-cyan-300 transition shrink-0" title="${t.enabled ? 'Pause tracking' : 'Resume tracking'}">
             <i class="fa-solid ${t.enabled ? 'fa-toggle-on' : 'fa-toggle-off'} text-lg"></i>

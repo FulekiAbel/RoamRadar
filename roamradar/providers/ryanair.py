@@ -4,6 +4,7 @@ import asyncio
 import calendar
 from datetime import date, datetime, timedelta, timezone
 import logging
+import statistics
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
@@ -82,6 +83,13 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
         self.max_deals_per_month_per_airport = max(1, max_deals_per_month_per_airport)
         self.use_daily_calendar = use_daily_calendar
         self._client = client
+        self._pending_baselines: List[Dict[str, Any]] = []
+
+    def consume_monthly_baselines(self) -> List[Dict[str, Any]]:
+        """Return and clear unfiltered monthly median baselines computed during the last scan."""
+        items = list(self._pending_baselines)
+        self._pending_baselines.clear()
+        return items
 
     async def _fetch_one_way_month_calendar(
         self,
@@ -197,17 +205,14 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
         now = datetime.now(timezone.utc)
         today = date.today()
         by_month: Dict[str, List[FlightDeal]] = {}
+        unfiltered_prices_by_month: Dict[str, List[float]] = {}
+        currency_seen = self.currency
 
         for d_out, out_info in outbound_days.items():
             if d_out < today:
                 continue
-            if target.date_from and d_out < target.date_from:
-                continue
-            if target.date_to and d_out > target.date_to:
-                continue
-            # Quick prune: if one-way alone exceeds max_price, no return pairing can qualify
-            if out_info["price"] > target.max_price:
-                continue
+            ym = d_out.strftime("%Y-%m")
+            currency_seen = out_info.get("currency") or currency_seen
 
             for nights in range(max(0, target.min_nights), max(target.min_nights, target.max_nights) + 1):
                 d_in = d_out + timedelta(days=nights)
@@ -216,6 +221,13 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
                     continue
 
                 total_price = round(out_info["price"] + in_info["price"], 2)
+                # Always record unfiltered pair price into monthly baseline (no max_price bias!)
+                unfiltered_prices_by_month.setdefault(ym, []).append(total_price)
+
+                if target.date_from and d_out < target.date_from:
+                    continue
+                if target.date_to and d_out > target.date_to:
+                    continue
                 if total_price > target.max_price:
                     continue
 
@@ -233,7 +245,7 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
                     transfers=0,
                     return_transfers=0,
                     price=total_price,
-                    currency=out_info.get("currency") or self.currency,
+                    currency=currency_seen,
                     booking_url=_build_ryanair_booking_url(
                         origin.upper(), arrival_airport.upper(), d_out, d_in
                     ),
@@ -245,8 +257,27 @@ class RyanairDirectProvider(FlightDiscoveryProvider):
                 )
 
                 if target.matches(deal):
-                    ym = d_out.strftime("%Y-%m")
                     by_month.setdefault(ym, []).append(deal)
+
+        # Compute unfiltered monthly medians whenever sample size is meaningful (>= 4 pairings)
+        for ym, all_prices in unfiltered_prices_by_month.items():
+            if len(all_prices) < 4:
+                continue
+            sorted_p = sorted(all_prices)
+            p25 = sorted_p[max(0, len(sorted_p) // 4)]
+            self._pending_baselines.append(
+                {
+                    "origin": origin.upper(),
+                    "destination_airport": arrival_airport.upper(),
+                    "month": ym,
+                    "median_price": round(statistics.median(sorted_p), 2),
+                    "p25_price": round(p25, 2),
+                    "min_price": round(sorted_p[0], 2),
+                    "sample_count": len(sorted_p),
+                    "currency": currency_seen,
+                    "source": "ryanair_direct",
+                }
+            )
 
         # Keep the top cheapest combinations per month so every month gets balanced coverage
         selected: List[FlightDeal] = []

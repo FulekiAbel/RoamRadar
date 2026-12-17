@@ -2,6 +2,7 @@
 
 from datetime import date, datetime, timedelta, timezone
 import logging
+import statistics
 import time
 from typing import Any, Dict, List, Optional
 import httpx
@@ -29,6 +30,13 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
         self._client = client
         self._quota_cache: Optional[Dict[str, Any]] = None
         self._quota_cached_at: float = 0.0
+        self._pending_baselines: List[Dict[str, Any]] = []
+
+    def consume_monthly_baselines(self) -> List[Dict[str, Any]]:
+        """Return and clear unfiltered monthly medians collected during calendar scans."""
+        items = list(self._pending_baselines)
+        self._pending_baselines.clear()
+        return items
 
     def invalidate_quota_cache(self) -> None:
         """Clear cached account quota so the next lookup fetches fresh remaining credits."""
@@ -280,6 +288,7 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                 return []
 
             entries = payload.get("prices") or payload.get("calendar") or []
+            unfiltered_by_month: Dict[str, List[float]] = {}
             for entry in entries:
                 try:
                     raw_price = entry.get("price")
@@ -293,6 +302,8 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                     price = round(float(raw_price), 2)
                     if price <= 0 or ret_d < dep_d:
                         continue
+
+                    unfiltered_by_month.setdefault(dep_d.strftime("%Y-%m"), []).append(price)
 
                     deal = FlightDeal(
                         origin=departure_id,
@@ -317,6 +328,24 @@ class SerpApiGoogleFlightsProvider(FlightVerificationProvider):
                 except Exception as parse_err:
                     logger.debug(f"Skipping calendar entry: {parse_err}")
                     continue
+
+            for ym, prices_list in unfiltered_by_month.items():
+                if len(prices_list) < 4:
+                    continue
+                sorted_p = sorted(prices_list)
+                self._pending_baselines.append(
+                    {
+                        "origin": departure_id,
+                        "destination_airport": primary_dest_ap,
+                        "month": ym,
+                        "median_price": round(statistics.median(sorted_p), 2),
+                        "p25_price": round(sorted_p[max(0, len(sorted_p) // 4)], 2),
+                        "min_price": round(sorted_p[0], 2),
+                        "sample_count": len(sorted_p),
+                        "currency": settings.DEFAULT_CURRENCY.upper(),
+                        "source": "google_flights",
+                    }
+                )
 
             deals.sort(key=lambda d: (d.price, d.departure_date))
             return deals[:15]

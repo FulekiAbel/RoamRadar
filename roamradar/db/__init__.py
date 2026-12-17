@@ -15,6 +15,7 @@ from roamradar.db.schema import (
     CheckRunORM,
     DealPriceHistoryORM,
     DiscoveredDealORM,
+    RouteMonthlyBaselineORM,
     SearchTargetORM,
 )
 
@@ -29,6 +30,7 @@ __all__ = [
     "SearchTargetORM",
     "DiscoveredDealORM",
     "DealPriceHistoryORM",
+    "RouteMonthlyBaselineORM",
     "AlertHistoryORM",
     "CheckRunORM",
     "AppSettingORM",

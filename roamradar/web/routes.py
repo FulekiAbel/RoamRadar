@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from roamradar.config import settings
+import statistics
 from roamradar.core.airports import (
     get_airport_label,
     get_google_flights_arrival_id,
@@ -26,6 +27,8 @@ from roamradar.db.repository import (
     get_check_run,
     get_deal_price_history,
     get_deals,
+    get_monthly_baselines_for_destination,
+    get_monthly_baselines_map,
     get_recent_runs,
     get_route_price_trend,
     get_target_by_id,
@@ -34,6 +37,7 @@ from roamradar.db.repository import (
     set_app_setting,
     toggle_deal_pinned,
     toggle_target_enabled,
+    upsert_route_monthly_baseline,
     upsert_target,
 )
 from roamradar.db.schema import DiscoveredDealORM
@@ -76,8 +80,14 @@ class SettingsUpdatePayload(BaseModel):
     max_verifications_per_scan: Optional[int] = Field(None, ge=1, le=50)
 
 
-def target_to_dict(t) -> Dict[str, Any]:
+def target_to_dict(t, monthly_baselines: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     meta = get_target_metadata(t.destination_code)
+    baselines = monthly_baselines if monthly_baselines is not None else []
+    typical_median = (
+        round(statistics.median([b["median_price"] for b in baselines]), 2)
+        if baselines
+        else None
+    )
     return {
         "id": t.id,
         "destination_code": t.destination_code,
@@ -96,6 +106,8 @@ def target_to_dict(t) -> Dict[str, Any]:
         "weekends_only": bool(getattr(t, "weekends_only", False)),
         "direct_only": bool(getattr(t, "direct_only", True)),
         "enabled": t.enabled,
+        "typical_median": typical_median,
+        "monthly_baselines": baselines,
         "created_at": t.created_at.isoformat() if t.created_at else None,
         "updated_at": t.updated_at.isoformat() if t.updated_at else None,
     }
@@ -111,7 +123,7 @@ def _iso_dt(val) -> Optional[str]:
     return str(val)
 
 
-def deal_to_dict(d) -> Dict[str, Any]:
+def deal_to_dict(d, baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None) -> Dict[str, Any]:
     orig_ap = (getattr(d, "origin_airport", None) or d.origin).upper()
     dest_ap = (getattr(d, "destination_airport", None) or d.destination).upper()
 
@@ -145,6 +157,20 @@ def deal_to_dict(d) -> Dict[str, Any]:
 
     dest_meta = get_target_metadata(dest_ap)
 
+    typical_month_price: Optional[float] = None
+    vs_typical_pct: Optional[int] = None
+    typical_sample_count: Optional[int] = None
+    if baselines_map:
+        ym = dep_str[:7]
+        b = baselines_map.get((dest_ap, ym))
+        if b and b.get("median_price"):
+            typical_month_price = float(b["median_price"])
+            typical_sample_count = int(b.get("sample_count") or 0)
+            if typical_month_price > 0:
+                vs_typical_pct = round(
+                    ((float(d.price) - typical_month_price) / typical_month_price) * 100
+                )
+
     return {
         "id": getattr(d, "id", None),
         "target_id": getattr(d, "target_id", None),
@@ -169,6 +195,9 @@ def deal_to_dict(d) -> Dict[str, Any]:
         "previous_price": float(prev_price) if prev_price is not None else None,
         "lowest_price": float(lowest_price) if lowest_price is not None else float(d.price),
         "price_change": price_change,
+        "typical_month_price": typical_month_price,
+        "vs_typical_pct": vs_typical_pct,
+        "typical_sample_count": typical_sample_count,
         "currency": d.currency,
         "booking_url": d.booking_url,
         "google_flights_url": google_url,
@@ -233,10 +262,22 @@ def suggest_locations(
 
 
 @router.get("/api/targets")
-def list_targets(db: Session = Depends(get_db_session)) -> List[Dict[str, Any]]:
-    """Return all search targets."""
+def list_targets(
+    request: Request, db: Session = Depends(get_db_session)
+) -> List[Dict[str, Any]]:
+    """Return all search targets enriched with unfiltered monthly median baselines."""
+    engine = getattr(request.app.state, "engine", None)
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
     targets = get_all_targets(db)
-    return [target_to_dict(t) for t in targets]
+    return [
+        target_to_dict(
+            t,
+            monthly_baselines=get_monthly_baselines_for_destination(
+                db, t.destination_code, origin=origin
+            ),
+        )
+        for t in targets
+    ]
 
 
 @router.post("/api/targets")
@@ -371,6 +412,20 @@ async def calendar_scan_target(
         save_deal(db, deal, target_id=target_orm.id)
         saved_count += 1
 
+    for b in verification_provider.consume_monthly_baselines():
+        upsert_route_monthly_baseline(
+            db,
+            origin=b["origin"],
+            destination_airport=b["destination_airport"],
+            month=b["month"],
+            median_price=b["median_price"],
+            min_price=b["min_price"],
+            sample_count=b["sample_count"],
+            p25_price=b.get("p25_price"),
+            currency=b.get("currency", "EUR"),
+            source=b.get("source", "google_flights"),
+        )
+
     return {
         "target_id": target_orm.id,
         "destination_code": target_orm.destination_code,
@@ -383,11 +438,14 @@ async def calendar_scan_target(
 @router.get("/api/routes/{destination_code}/trend")
 def get_route_trend_endpoint(
     destination_code: str,
+    request: Request,
     days: int = Query(30, ge=1, le=180),
     db: Session = Depends(get_db_session),
 ) -> Dict[str, Any]:
-    """Return 30-day route-level best/average price trend and deal verdict."""
-    trend = get_route_price_trend(db, destination_code, days=days)
+    """Return 30-day route-level best/average price trend, unfiltered monthly medians, and verdict."""
+    engine = getattr(request.app.state, "engine", None)
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    trend = get_route_price_trend(db, destination_code, days=days, origin=origin)
     meta = get_target_metadata(destination_code)
     return {
         **trend,
@@ -398,6 +456,7 @@ def get_route_trend_endpoint(
 
 @router.get("/api/deals")
 def list_deals(
+    request: Request,
     destination: Optional[str] = None,
     verified_only: bool = False,
     direct_only: bool = False,
@@ -407,7 +466,10 @@ def list_deals(
     limit: int = Query(200, ge=1, le=500),
     db: Session = Depends(get_db_session),
 ) -> List[Dict[str, Any]]:
-    """Return discovered flight deals with freshness, directness, watchlist, and verification filters."""
+    """Return discovered flight deals enriched with unfiltered monthly median baselines."""
+    engine = getattr(request.app.state, "engine", None)
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    baselines_map = get_monthly_baselines_map(db, origin=origin)
     deals = get_deals(
         db,
         destination=destination,
@@ -418,7 +480,7 @@ def list_deals(
         include_expired=include_expired,
         limit=limit,
     )
-    return [deal_to_dict(d) for d in deals]
+    return [deal_to_dict(d, baselines_map=baselines_map) for d in deals]
 
 
 @router.patch("/api/deals/{deal_id}/pin")

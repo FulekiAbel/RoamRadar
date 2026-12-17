@@ -612,6 +612,58 @@ def test_ryanair_daily_calendar_pairing_finds_multiple_trips():
     asyncio.run(_run())
 
 
+def test_ryanair_computes_unfiltered_monthly_median_baseline():
+    from roamradar.providers.ryanair import RyanairDirectProvider
+
+    async def _run():
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if "/oneWayFares/BUD/STN/cheapestPerDay" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "outbound": {
+                            "fares": [
+                                {"day": "2027-02-01", "departureDate": "2027-02-01T08:00:00", "price": {"value": 20.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                                {"day": "2027-02-02", "departureDate": "2027-02-02T08:00:00", "price": {"value": 45.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                                {"day": "2027-02-03", "departureDate": "2027-02-03T08:00:00", "price": {"value": 60.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                            ]
+                        }
+                    },
+                )
+            if "/oneWayFares/STN/BUD/cheapestPerDay" in path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "outbound": {
+                            "fares": [
+                                {"day": "2027-02-03", "departureDate": "2027-02-03T18:00:00", "price": {"value": 20.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                                {"day": "2027-02-04", "departureDate": "2027-02-04T18:00:00", "price": {"value": 45.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                                {"day": "2027-02-05", "departureDate": "2027-02-05T18:00:00", "price": {"value": 60.0, "currencyCode": "EUR"}, "soldOut": False, "unavailable": False},
+                            ]
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+            provider = RyanairDirectProvider(client=client)
+            # Even with max_price=45 (which only keeps the €40 trip), median must reflect ALL pairings!
+            target = SearchTarget(destination_code="STN", destination_name="London Stansted", max_price=45.0, min_nights=2, max_nights=3)
+            deals = await provider.discover_deals("BUD", target, "2027-02", "2027-02")
+            baselines = provider.consume_monthly_baselines()
+
+        assert len(deals) == 1
+        assert deals[0].price == 40.0
+        assert len(baselines) == 1
+        assert baselines[0]["month"] == "2027-02"
+        # Unfiltered pairings include €40, €65, €90, €105, €120 -> median is much higher than €45 max_price!
+        assert baselines[0]["median_price"] > 60.0
+        assert baselines[0]["sample_count"] >= 5
+
+    asyncio.run(_run())
+
+
 def test_serpapi_google_flights_calendar_discovery():
     async def _run():
         def mock_handler(request: httpx.Request) -> httpx.Response:

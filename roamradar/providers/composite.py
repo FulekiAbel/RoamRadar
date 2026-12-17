@@ -17,6 +17,15 @@ class CompositeDiscoveryProvider(FlightDiscoveryProvider):
     def __init__(self, providers: List[FlightDiscoveryProvider]):
         self.providers = providers
 
+    def consume_monthly_baselines(self) -> List[Dict]:
+        """Collect unfiltered monthly baselines produced by any underlying discovery provider."""
+        baselines: List[Dict] = []
+        for p in self.providers:
+            consumer = getattr(p, "consume_monthly_baselines", None)
+            if callable(consumer):
+                baselines.extend(consumer())
+        return baselines
+
     async def discover_deals(
         self,
         origin: str,

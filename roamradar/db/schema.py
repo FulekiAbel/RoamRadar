@@ -105,6 +105,29 @@ class DealPriceHistoryORM(Base):
     )
 
 
+class RouteMonthlyBaselineORM(Base):
+    """Unfiltered monthly median round-trip fare baseline per origin/airport/month."""
+
+    __tablename__ = "route_monthly_baselines"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    origin: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    destination_airport: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    month: Mapped[str] = mapped_column(String(7), index=True, nullable=False)  # YYYY-MM
+    median_price: Mapped[float] = mapped_column(Float, nullable=False)
+    p25_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    min_price: Mapped[float] = mapped_column(Float, nullable=False)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    currency: Mapped[str] = mapped_column(String(10), default="EUR", nullable=False)
+    source: Mapped[str] = mapped_column(String(30), default="ryanair_direct", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
 class AlertHistoryORM(Base):
     """Tracks sent notifications to prevent duplicate alerts unless price drops significantly."""
 

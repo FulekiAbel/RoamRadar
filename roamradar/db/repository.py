@@ -1,7 +1,8 @@
 """Repository layer for database operations on search targets, deals, price history, alerts, and runs."""
 
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+import statistics
+from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from roamradar.core.airports import airport_matches_target, is_country_target
@@ -12,6 +13,7 @@ from roamradar.db.schema import (
     CheckRunORM,
     DealPriceHistoryORM,
     DiscoveredDealORM,
+    RouteMonthlyBaselineORM,
     SearchTargetORM,
 )
 
@@ -437,12 +439,136 @@ def prune_expired_deals(
     return count
 
 
+def upsert_route_monthly_baseline(
+    db: Session,
+    origin: str,
+    destination_airport: str,
+    month: str,
+    median_price: float,
+    min_price: float,
+    sample_count: int,
+    p25_price: Optional[float] = None,
+    currency: str = "EUR",
+    source: str = "ryanair_direct",
+) -> RouteMonthlyBaselineORM:
+    """Persist or update an unfiltered monthly median round-trip price baseline."""
+    orig = origin.strip().upper()
+    dest_ap = destination_airport.strip().upper()
+    ym = month.strip()[:7]
+    now = datetime.now(timezone.utc)
+
+    existing = (
+        db.query(RouteMonthlyBaselineORM)
+        .filter(
+            RouteMonthlyBaselineORM.origin == orig,
+            RouteMonthlyBaselineORM.destination_airport == dest_ap,
+            RouteMonthlyBaselineORM.month == ym,
+        )
+        .first()
+    )
+
+    if existing:
+        existing.median_price = round(float(median_price), 2)
+        existing.p25_price = round(float(p25_price), 2) if p25_price is not None else existing.p25_price
+        existing.min_price = round(float(min_price), 2)
+        existing.sample_count = int(sample_count)
+        existing.currency = currency.upper()
+        existing.source = source
+        existing.updated_at = now
+        row = existing
+    else:
+        row = RouteMonthlyBaselineORM(
+            origin=orig,
+            destination_airport=dest_ap,
+            month=ym,
+            median_price=round(float(median_price), 2),
+            p25_price=round(float(p25_price), 2) if p25_price is not None else None,
+            min_price=round(float(min_price), 2),
+            sample_count=int(sample_count),
+            currency=currency.upper(),
+            source=source,
+            updated_at=now,
+        )
+        db.add(row)
+
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def get_monthly_baselines_map(
+    db: Session, origin: Optional[str] = None
+) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Return {(destination_airport, YYYY-MM): baseline_dict} for fast O(1) lookup."""
+    query = db.query(RouteMonthlyBaselineORM)
+    if origin:
+        query = query.filter(RouteMonthlyBaselineORM.origin == origin.strip().upper())
+
+    result: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for row in query.all():
+        result[(row.destination_airport.upper(), row.month)] = {
+            "origin": row.origin,
+            "destination_airport": row.destination_airport,
+            "month": row.month,
+            "median_price": float(row.median_price),
+            "p25_price": float(row.p25_price) if row.p25_price is not None else None,
+            "min_price": float(row.min_price),
+            "sample_count": int(row.sample_count),
+            "currency": row.currency,
+            "source": row.source,
+        }
+    return result
+
+
+def get_monthly_baselines_for_destination(
+    db: Session, destination_code: str, origin: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Return sorted monthly median baselines aggregated across all airports matching destination_code."""
+    dest_clean = (destination_code or "").strip().upper()
+    query = db.query(RouteMonthlyBaselineORM)
+    if origin:
+        query = query.filter(RouteMonthlyBaselineORM.origin == origin.strip().upper())
+
+    current_ym = date.today().strftime("%Y-%m")
+    by_month: Dict[str, List[RouteMonthlyBaselineORM]] = {}
+    for row in query.all():
+        if row.month < current_ym:
+            continue
+        if airport_matches_target(row.destination_airport, row.destination_airport, dest_clean):
+            by_month.setdefault(row.month, []).append(row)
+
+    out: List[Dict[str, Any]] = []
+    for ym in sorted(by_month.keys()):
+        rows = by_month[ym]
+        medians = [float(r.median_price) for r in rows]
+        mins = [float(r.min_price) for r in rows]
+        p25s = [float(r.p25_price) for r in rows if r.p25_price is not None]
+        total_samples = sum(int(r.sample_count) for r in rows)
+        out.append(
+            {
+                "month": ym,
+                "median_price": round(statistics.median(medians), 2),
+                "p25_price": round(min(p25s), 2) if p25s else None,
+                "min_price": round(min(mins), 2),
+                "sample_count": total_samples,
+                "airports": sorted({r.destination_airport for r in rows}),
+            }
+        )
+    return out
+
+
 def get_route_price_trend(
-    db: Session, destination_code: str, days: int = 30
+    db: Session, destination_code: str, days: int = 30, origin: Optional[str] = None
 ) -> Dict[str, object]:
-    """Compute daily best/average price trend and verdict for a destination over the last N days."""
+    """Compute daily best/average price trend, unfiltered monthly medians, and verdict for a destination."""
     dest_clean = (destination_code or "").strip().upper()
     since_dt = datetime.now(timezone.utc) - timedelta(days=max(1, days))
+    monthly_baselines = get_monthly_baselines_for_destination(db, dest_clean, origin=origin)
+    overall_median = (
+        round(statistics.median([b["median_price"] for b in monthly_baselines]), 2)
+        if monthly_baselines
+        else None
+    )
 
     all_deals = db.query(DiscoveredDealORM).all()
     matching_deal_ids = {
@@ -456,6 +582,8 @@ def get_route_price_trend(
             "destination_code": dest_clean,
             "days": days,
             "series": [],
+            "monthly_baselines": monthly_baselines,
+            "typical_median": overall_median,
             "current_best": None,
             "all_time_low": None,
             "avg_price": None,
@@ -506,13 +634,21 @@ def get_route_price_trend(
     avg_price = round(sum(all_prices) / len(all_prices), 2) if all_prices else current_best
 
     verdict = "Tracking started"
-    if current_best is not None and avg_price is not None and len(all_prices) >= 2:
+    if current_best is not None and overall_median is not None and overall_median > 0:
+        pct_diff = round(((overall_median - current_best) / overall_median) * 100)
+        if pct_diff >= 30:
+            verdict = f"Great deal — {pct_diff}% below typical (~€{overall_median:.0f})"
+        elif pct_diff >= 15:
+            verdict = f"Good price — {pct_diff}% below typical (~€{overall_median:.0f})"
+        elif pct_diff <= -10:
+            verdict = f"Above typical (~€{overall_median:.0f})"
+        else:
+            verdict = f"Near typical fare (~€{overall_median:.0f})"
+    elif current_best is not None and avg_price is not None and len(all_prices) >= 2:
         if all_time_low is not None and current_best <= all_time_low * 1.05:
             verdict = "Great deal — near lowest seen"
         elif current_best <= avg_price * 0.92:
             verdict = "Good price — below average"
-        elif current_best >= avg_price * 1.12:
-            verdict = "Higher than usual"
         else:
             verdict = "Typical price for this route"
 
@@ -520,6 +656,8 @@ def get_route_price_trend(
         "destination_code": dest_clean,
         "days": days,
         "series": series,
+        "monthly_baselines": monthly_baselines,
+        "typical_median": overall_median,
         "current_best": current_best,
         "all_time_low": all_time_low,
         "avg_price": avg_price,

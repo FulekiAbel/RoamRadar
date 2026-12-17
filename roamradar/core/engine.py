@@ -17,6 +17,7 @@ from roamradar.db.repository import (
     record_alert_sent,
     save_deal,
     start_check_run,
+    upsert_route_monthly_baseline,
 )
 from roamradar.providers.base import FlightDiscoveryProvider, FlightVerificationProvider
 
@@ -141,6 +142,23 @@ class MonitoringEngine:
                             to_month=to_month,
                         )
                         routes_scanned += 1
+
+                        # Persist any unfiltered monthly median baselines computed by the provider
+                        consume_baselines = getattr(self.discovery_provider, "consume_monthly_baselines", None)
+                        if callable(consume_baselines):
+                            for b in consume_baselines():
+                                upsert_route_monthly_baseline(
+                                    db,
+                                    origin=b["origin"],
+                                    destination_airport=b["destination_airport"],
+                                    month=b["month"],
+                                    median_price=b["median_price"],
+                                    min_price=b["min_price"],
+                                    sample_count=b["sample_count"],
+                                    p25_price=b.get("p25_price"),
+                                    currency=b.get("currency", "EUR"),
+                                    source=b.get("source", "ryanair_direct"),
+                                )
 
                         # Filter to future matching deals and inspect cheapest first
                         matching = [
