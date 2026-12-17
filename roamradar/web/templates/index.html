@@ -11,6 +11,17 @@
     ::-webkit-scrollbar-track { background: #0f172a; }
     ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
     ::-webkit-scrollbar-thumb:hover { background: #475569; }
+
+    /* Travel Map */
+    .float-tooltip-kap, .scene-tooltip { background: transparent !important; padding: 0 !important; box-shadow: none !important; }
+    .tm-tip { background: rgba(2, 6, 23, 0.92); border: 1px solid #1e293b; color: #e2e8f0; border-radius: 10px; padding: 6px 10px; font: 500 11px/1.35 ui-sans-serif, system-ui, sans-serif; white-space: nowrap; box-shadow: 0 10px 25px -10px rgba(0,0,0,.6); }
+    .tm-tip .tm-sub { color: #94a3b8; font-weight: 400; }
+    #travelMap2d svg { display: block; width: 100%; height: 100%; cursor: grab; }
+    #travelMap2d svg:active { cursor: grabbing; }
+    .tm-country { transition: fill .25s ease, opacity .2s ease; }
+    .tm-country:hover { filter: brightness(1.35); }
+    .tm-arc-anim { stroke-dasharray: 6 10; animation: tm-dash 1.6s linear infinite; }
+    @keyframes tm-dash { to { stroke-dashoffset: -32; } }
   </style>
 </head>
 <body class="min-h-full flex flex-col font-sans antialiased bg-slate-950 text-slate-100" data-origin="{{ origin }}" data-adults="{{ adults }}">
@@ -68,6 +79,10 @@
         <button onclick="switchTab('runs')" id="tabRuns" class="py-2.5 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-1.5 shrink-0">
           <span>History</span>
         </button>
+        <button onclick="switchTab('travel')" id="tabTravel" class="py-2.5 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-1.5 shrink-0">
+          <span>Travel Map</span>
+          <span id="tabTravelBadge" class="px-1.5 py-0.2 text-[10px] rounded-full bg-slate-900 text-slate-500" title="Countries visited">0</span>
+        </button>
       </nav>
       <div class="hidden sm:flex items-center space-x-3 text-[11px] text-slate-500 shrink-0">
         <button
@@ -116,6 +131,9 @@
           <span>Add</span>
         </button>
       </div>
+
+      <!-- Wishlist Category Context Banner (shown when Wishlist pill is selected) -->
+      <div id="wishlistDealsBanner" class="hidden px-3.5 py-2.5 rounded-xl bg-violet-950/35 border border-violet-800/50 text-xs"></div>
 
       <!-- Row 2: Compact Filter Bar -->
       <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -199,17 +217,31 @@
 
     <!-- TAB 3: Targets -->
     <section id="panelTargets" class="hidden space-y-4">
-      <div class="flex items-center justify-between">
-        <p class="text-xs text-slate-400">
-          Monitored cities &amp; countries from <strong class="text-white js-origin-text">{{ origin }}</strong>.
-        </p>
-        <button onclick="openTargetModal()" class="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white transition">
-          <i class="fa-solid fa-plus mr-1.5"></i>
-          Add Destination
-        </button>
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <div id="targetCategoryPills" class="inline-flex items-center gap-1.5 text-xs"></div>
+          <p class="text-xs text-slate-400">
+            Monitored cities &amp; countries from <strong class="text-white js-origin-text">{{ origin }}</strong>.
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="scanWishlistTargetsBtn" onclick="scanWishlistTargets()" class="hidden inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg bg-violet-600 hover:bg-violet-500 text-white transition">
+            <i class="fa-solid fa-star mr-1.5 text-[10px]"></i>
+            Scan Wishlist
+          </button>
+          <button onclick="openTargetModal()" class="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white transition">
+            <i class="fa-solid fa-plus mr-1.5"></i>
+            Add Destination
+          </button>
+        </div>
       </div>
 
+      <div id="wishlistTargetsBanner" class="hidden px-3.5 py-2.5 rounded-xl bg-violet-950/35 border border-violet-800/50 text-xs"></div>
+
       <div id="targetsContainer" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5"></div>
+
+      <!-- Wishlist Category Flights (shown when Targets -> Wishlist category is active) -->
+      <div id="wishlistTargetsFlights" class="hidden space-y-4 pt-2 border-t border-slate-800/80"></div>
     </section>
 
     <!-- TAB 4: Scan History -->
@@ -232,7 +264,178 @@
       </div>
     </section>
 
+    <!-- TAB 5: Travel Map -->
+    <section id="panelTravel" class="hidden space-y-5">
+      <div class="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold text-white flex items-center gap-2"><i class="fa-solid fa-earth-europe text-cyan-400"></i> Travel Map</h2>
+          <p class="text-xs text-slate-400 mt-0.5">Your flights, countries and passport stats &mdash; click any country to mark it.</p>
+        </div>
+      </div>
+
+      <!-- Unified map canvas -->
+      <div id="travelCanvas" class="relative h-[460px] sm:h-[540px] lg:h-[580px] rounded-2xl border border-slate-800 bg-slate-900/60 overflow-hidden" style="background: radial-gradient(ellipse at center, #0b1a2e 0%, #020617 70%);">
+        <div id="travelGlobe" class="absolute inset-0"></div>
+        <div id="travelMap2d" class="absolute inset-0 hidden"></div>
+
+        <div id="travelLoading" class="absolute inset-0 z-30 flex flex-col items-center justify-center text-slate-400 text-xs bg-slate-950/40">
+          <i class="fa-solid fa-earth-americas fa-spin text-2xl text-cyan-500 mb-2"></i>
+          <span id="travelLoadingText">Loading world map&hellip;</span>
+        </div>
+
+        <!-- Floating toolbar -->
+        <div class="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-start justify-between gap-2 pointer-events-none text-xs">
+          <div class="flex flex-wrap items-center gap-2 pointer-events-auto">
+            <div class="inline-flex p-0.5 rounded-lg bg-slate-950/80 border border-slate-800 backdrop-blur">
+              <button id="travelMode3d" onclick="TravelMap.setMode('3d')" class="px-2.5 py-1 rounded-md font-semibold transition"><i class="fa-solid fa-globe mr-1"></i>3D Globe</button>
+              <button id="travelMode2d" onclick="TravelMap.setMode('2d')" class="px-2.5 py-1 rounded-md font-semibold transition"><i class="fa-solid fa-map mr-1"></i>2D Map</button>
+            </div>
+            <button id="travelLayerFlights" onclick="TravelMap.toggleLayer('flights')" class="tm-pill px-2.5 py-1 rounded-lg border backdrop-blur transition"><i class="fa-solid fa-plane mr-1"></i>Flights</button>
+            <button id="travelLayerWishlist" onclick="TravelMap.toggleLayer('wishlist')" class="tm-pill px-2.5 py-1 rounded-lg border backdrop-blur transition"><i class="fa-solid fa-star mr-1"></i>Wishlist</button>
+            <button id="travelLayerRotate" onclick="TravelMap.toggleLayer('autoRotate')" class="tm-pill px-2.5 py-1 rounded-lg border backdrop-blur transition"><i class="fa-solid fa-rotate mr-1"></i>Auto-Rotate</button>
+            <button onclick="TravelMap.resetView()" class="px-2.5 py-1 rounded-lg border border-slate-800 bg-slate-950/80 text-slate-300 hover:text-white hover:border-slate-600 backdrop-blur transition"><i class="fa-solid fa-crosshairs mr-1"></i>Reset View</button>
+          </div>
+          <button onclick="TravelMap.openFlightModal()" class="pointer-events-auto inline-flex items-center px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold shadow-lg shadow-cyan-900/40 transition active:scale-95">
+            <i class="fa-solid fa-plus mr-1.5 text-[10px]"></i>Log Flight
+          </button>
+        </div>
+
+        <!-- 2D zoom controls -->
+        <div id="travelZoomControls" class="hidden absolute bottom-3 right-3 z-20 flex-col rounded-lg overflow-hidden border border-slate-800 bg-slate-950/80 backdrop-blur text-slate-300 text-xs">
+          <button onclick="TravelMap.zoomBy(1.6)" class="w-8 h-8 hover:bg-slate-800 hover:text-white" title="Zoom in"><i class="fa-solid fa-plus"></i></button>
+          <button onclick="TravelMap.zoomBy(1/1.6)" class="w-8 h-8 hover:bg-slate-800 hover:text-white border-t border-slate-800" title="Zoom out"><i class="fa-solid fa-minus"></i></button>
+          <button onclick="TravelMap.resetView()" class="w-8 h-8 hover:bg-slate-800 hover:text-white border-t border-slate-800" title="Reset"><i class="fa-solid fa-expand"></i></button>
+        </div>
+
+        <!-- Legend -->
+        <div class="absolute bottom-3 left-3 z-20 px-3 py-2 rounded-xl bg-slate-950/80 border border-slate-800 backdrop-blur text-[11px] text-slate-300 space-y-1 pointer-events-none">
+          <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-sm" style="background:#f59e0b"></span>Lived in</div>
+          <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-sm" style="background:#10b981"></span>Visited</div>
+          <div class="flex items-center gap-2"><span class="w-2.5 h-2.5 rounded-sm" style="background:#8b5cf6"></span>Wishlist</div>
+          <div class="flex items-center gap-2"><span class="w-3 h-0.5 rounded" style="background:linear-gradient(90deg,#22d3ee,#38bdf8)"></span>Flight routes</div>
+        </div>
+
+        <!-- Country inspector popover -->
+        <div id="travelInspector" class="hidden absolute top-14 right-3 z-30 w-72 max-w-[calc(100%-1.5rem)] rounded-xl bg-slate-950/95 border border-slate-700 shadow-2xl backdrop-blur p-3.5 text-xs"></div>
+
+        <!-- 2D tooltip -->
+        <div id="travelTooltip" class="hidden absolute z-30 pointer-events-none"></div>
+      </div>
+
+      <!-- Passport KPI cards -->
+      <div id="travelKpis" class="grid grid-cols-2 lg:grid-cols-4 gap-3"></div>
+
+      <!-- Continents + highlights -->
+      <div class="grid grid-cols-1 lg:grid-cols-5 gap-3">
+        <div class="lg:col-span-2 bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-xs font-semibold text-slate-200 uppercase tracking-wide">Continents</h3>
+            <span class="text-[11px] text-slate-500">Click to focus</span>
+          </div>
+          <div id="travelContinents" class="space-y-2"></div>
+        </div>
+        <div id="travelHighlights" class="lg:col-span-3 grid grid-cols-1 sm:grid-cols-2 gap-3"></div>
+      </div>
+
+      <!-- Flight log / countries checklist -->
+      <div class="bg-slate-900/70 border border-slate-800 rounded-xl">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 border-b border-slate-800">
+          <nav class="flex space-x-5 text-xs font-medium">
+            <button id="travelLowerTabLog" onclick="TravelMap.setLowerTab('log')" class="pb-2.5 border-b-2">Flight Log <span id="travelLogCount" class="ml-1 px-1.5 rounded-full bg-slate-800 text-slate-400 text-[10px]">0</span></button>
+            <button id="travelLowerTabCountries" onclick="TravelMap.setLowerTab('countries')" class="pb-2.5 border-b-2">Countries Checklist</button>
+          </nav>
+        </div>
+        <div id="travelLowerLog" class="p-4 space-y-3">
+          <div class="relative">
+            <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs pointer-events-none"></i>
+            <input id="travelLogSearch" type="text" oninput="TravelMap.renderFlightLog()" placeholder="Search flights by airport, city, airline, notes..." class="w-full bg-slate-800 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500">
+          </div>
+          <div id="travelFlightList" class="space-y-2 max-h-[520px] overflow-y-auto pr-1"></div>
+        </div>
+        <div id="travelLowerCountries" class="hidden p-4 space-y-3">
+          <div class="flex flex-wrap gap-2">
+            <div class="relative flex-1 min-w-[180px]">
+              <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs pointer-events-none"></i>
+              <input id="travelCountrySearch" type="text" oninput="TravelMap.renderCountryChecklist()" placeholder="Search countries (e.g. Monaco, Malta, Singapore)..." class="w-full bg-slate-800 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-500">
+            </div>
+            <select id="travelCountryContinent" onchange="TravelMap.renderCountryChecklist()" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none">
+              <option value="">All continents</option>
+              <option>Europe</option><option>Asia</option><option>North America</option><option>South America</option><option>Africa</option><option>Oceania</option>
+            </select>
+            <select id="travelCountryStatusFilter" onchange="TravelMap.renderCountryChecklist()" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none">
+              <option value="">Any status</option>
+              <option value="been">Visited or lived</option>
+              <option value="wishlist">Wishlist</option>
+              <option value="none">Not yet</option>
+            </select>
+          </div>
+          <div id="travelCountryList" class="divide-y divide-slate-800/70 max-h-[520px] overflow-y-auto pr-1"></div>
+        </div>
+      </div>
+    </section>
+
   </main>
+
+  <!-- Travel Map: Add / Edit Flight Modal -->
+  <div id="travelFlightModal" onclick="TravelMap.onModalBackdrop(event)" class="fixed inset-0 z-50 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-5 space-y-4 shadow-2xl">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <h3 id="travelFlightModalTitle" class="text-sm font-bold text-white">Log Flight</h3>
+        <button onclick="TravelMap.closeFlightModal()" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-base"></i></button>
+      </div>
+      <form id="travelFlightForm" onsubmit="TravelMap.submitFlight(event)" class="space-y-3.5 text-xs" autocomplete="off">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div class="relative">
+            <label for="travelOriginInput" class="block font-medium text-slate-300 mb-1">From</label>
+            <input id="travelOriginInput" type="text" required placeholder="Airport, city or IATA" oninput="TravelMap.onAirportInput('origin')" onfocus="TravelMap.onAirportInput('origin')" onkeydown="TravelMap.onAirportKeydown(event, 'origin')" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white focus:outline-none focus:border-cyan-500">
+            <div id="travelOriginSuggestions" class="hidden absolute left-0 right-0 sm:right-auto sm:w-80 mt-1 max-h-60 overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl shadow-2xl z-50 divide-y divide-slate-800/80"></div>
+          </div>
+          <div class="relative">
+            <label for="travelDestInput" class="block font-medium text-slate-300 mb-1">To</label>
+            <input id="travelDestInput" type="text" required placeholder="Airport, city or IATA" oninput="TravelMap.onAirportInput('dest')" onfocus="TravelMap.onAirportInput('dest')" onkeydown="TravelMap.onAirportKeydown(event, 'dest')" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white focus:outline-none focus:border-cyan-500">
+            <div id="travelDestSuggestions" class="hidden absolute left-0 right-0 sm:left-auto sm:w-80 mt-1 max-h-60 overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl shadow-2xl z-50 divide-y divide-slate-800/80"></div>
+          </div>
+        </div>
+
+        <div>
+          <span class="block font-medium text-slate-300 mb-1">Trip type</span>
+          <div class="inline-flex p-0.5 rounded-lg bg-slate-800 border border-slate-700">
+            <button type="button" id="travelTripOneWay" onclick="TravelMap.setTripType(false)" class="px-3 py-1 rounded-md font-semibold transition">One-way</button>
+            <button type="button" id="travelTripRound" onclick="TravelMap.setTripType(true)" class="px-3 py-1 rounded-md font-semibold transition">Round-trip</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label for="travelFlightDate" class="block font-medium text-slate-400 mb-1">Flight date <span class="text-slate-600">(optional)</span></label>
+            <input type="date" id="travelFlightDate" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-cyan-500">
+          </div>
+          <div id="travelReturnDateWrap" class="hidden">
+            <label for="travelReturnDate" class="block font-medium text-slate-400 mb-1">Return date <span class="text-slate-600">(optional)</span></label>
+            <input type="date" id="travelReturnDate" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white focus:outline-none focus:border-cyan-500">
+          </div>
+        </div>
+
+        <div>
+          <label for="travelAirline" class="block font-medium text-slate-400 mb-1">Airline <span class="text-slate-600">(optional)</span></label>
+          <input type="text" id="travelAirline" list="travelAirlineList" maxlength="100" placeholder="e.g. Wizz Air" class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white focus:outline-none focus:border-cyan-500">
+          <datalist id="travelAirlineList"></datalist>
+        </div>
+
+        <div>
+          <label for="travelNotes" class="block font-medium text-slate-400 mb-1">Notes <span class="text-slate-600">(optional)</span></label>
+          <textarea id="travelNotes" rows="2" maxlength="2000" placeholder="Window seat, great sunset over the Alps..." class="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white focus:outline-none focus:border-cyan-500 resize-none"></textarea>
+        </div>
+
+        <div id="travelFlightPreview" class="hidden p-2.5 rounded-xl bg-cyan-950/40 border border-cyan-800/60 text-cyan-100"></div>
+
+        <div class="flex items-center justify-end space-x-2 pt-3 border-t border-slate-800">
+          <button type="button" onclick="TravelMap.closeFlightModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition">Cancel</button>
+          <button type="submit" id="travelFlightSubmit" class="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 font-semibold text-white transition disabled:opacity-50">Save Flight</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- Destination Modal (Add / Edit) -->
   <div id="targetModal" onclick="onModalBackdropClick(event, 'targetModal')" class="fixed inset-0 z-50 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
@@ -469,6 +672,11 @@
     </div>
   </div>
 
+  <!-- Travel Map libraries (pinned, no build step) -->
+  <script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/globe.gl@2.41.4/dist/globe.gl.min.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/travel_map.js"></script>
 </body>
 </html>

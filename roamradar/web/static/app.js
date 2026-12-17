@@ -4,12 +4,14 @@
 
 let masterDeals = [];
 let allTargets = [];
+let wishlistCategoryData = { countries: [], targets: [], deals: [] };
+let selectedTargetCategory = 'all'; // 'all' | 'custom' | 'wishlist'
 let exploreDealsCache = [];
 let exploreLoadedOnce = false;
 let lastKnownRunId = null;
 let lastSeenPricesById = {};
 
-let selectedDestination = ''; // '' = all, '__PINNED__' = saved watchlist, or target destination_code
+let selectedDestination = ''; // '' = all, '__PINNED__' = saved, '__WISHLIST__' = Travel Map wishlist, or destination_code
 let selectedMonth = '';       // '' = any month, or 'YYYY-MM'
 let appOrigin = document.body?.dataset?.origin || 'BUD';
 let appAdults = Math.max(1, parseInt(document.body?.dataset?.adults || '1', 10) || 1);
@@ -120,9 +122,18 @@ function getDestinationFlag(destCode) {
   return target?.flag || DESTINATION_META[destCode]?.flag || '✈️';
 }
 
+function getWishlistCountryCodes() {
+  return new Set((wishlistCategoryData.countries || []).map(c => c.code));
+}
+
 function dealMatchesSelectedDestination(deal, destCode) {
   if (!destCode) return true;
   if (destCode === '__PINNED__') return Boolean(deal.is_pinned);
+  if (destCode === '__WISHLIST__') {
+    if (deal.is_wishlist) return true;
+    const wl = getWishlistCountryCodes();
+    return Boolean(deal.destination_country_code && wl.has(deal.destination_country_code));
+  }
   if (deal.destination === destCode || deal.destination_airport === destCode) return true;
   const target = allTargets.find(t => t.destination_code === destCode);
   if (target && Array.isArray(target.airports)) {
@@ -164,11 +175,34 @@ async function initDashboard() {
     loadProviderStatus(),
     loadQuota(),
     loadTargets(),
+    loadWishlistCategory(),
     loadDeals(),
     loadRuns(),
   ]);
   // Quietly poll every 3 minutes so background auto-scans refresh UI & trigger desktop alerts
   setInterval(pollForBackgroundScanUpdates, 180000);
+}
+
+async function loadWishlistCategory() {
+  try {
+    const res = await fetch('/api/targets/wishlist');
+    if (!res.ok) return;
+    wishlistCategoryData = await res.json();
+    renderTargets();
+    renderDeals();
+  } catch (err) {
+    console.warn('Wishlist category load failed:', err);
+  }
+}
+
+window.onTravelWishlistChanged = async function () {
+  await Promise.all([loadTargets(), loadWishlistCategory(), loadDeals()]);
+};
+
+function openWishlistDeals() {
+  selectedDestination = '__WISHLIST__';
+  selectedMonth = '';
+  switchTab('deals');
 }
 
 function isDesktopNotifyEnabled() {
@@ -375,7 +409,7 @@ async function loadProviderStatus() {
 // Tab Switching
 // -------------------------------------------------------------
 function switchTab(tabName) {
-  const tabs = ['deals', 'explore', 'targets', 'runs'];
+  const tabs = ['deals', 'explore', 'targets', 'runs', 'travel'];
   tabs.forEach(tab => {
     const cap = tab.charAt(0).toUpperCase() + tab.slice(1);
     const btn = document.getElementById(`tab${cap}`);
@@ -393,8 +427,10 @@ function switchTab(tabName) {
 
   if (tabName === 'deals') renderDeals();
   if (tabName === 'explore' && !exploreLoadedOnce) loadExploreDeals();
-  if (tabName === 'targets') loadTargets();
+  if (tabName === 'targets') { loadTargets(); loadWishlistCategory(); }
   if (tabName === 'runs') loadRuns();
+  if (tabName === 'travel' && window.TravelMap) window.TravelMap.onShow();
+  if (tabName !== 'travel' && window.TravelMap) window.TravelMap.onHide();
 }
 
 // -------------------------------------------------------------
@@ -462,6 +498,7 @@ async function loadDeals() {
     lastSeenPricesById = map;
     updatePriceDropsBanner();
     renderDeals();
+    renderTargets();
   } catch (err) {
     console.error(err);
     showToast('Failed to load deals', true);
@@ -492,6 +529,8 @@ function renderQuickFilterPills(baseDeals) {
   if (!pillsContainer) return;
 
   const pinnedCount = masterDeals.filter(d => d.is_pinned).length;
+  const wishlistDealsCount = baseDeals.filter(d => dealMatchesSelectedDestination(d, '__WISHLIST__')).length;
+  const wishlistCountriesCount = (wishlistCategoryData.countries || []).length;
   const destSet = new Set();
   allTargets.forEach(t => destSet.add(t.destination_code));
   baseDeals.forEach(d => destSet.add(d.destination));
@@ -507,6 +546,14 @@ function renderQuickFilterPills(baseDeals) {
     <button onclick="setDestinationFilter('')" class="px-3 py-1.5 rounded-lg transition flex items-center space-x-1.5 shrink-0 ${!selectedDestination ? activeCls : idleCls}">
       <span>All</span>
       <span class="opacity-70 text-[11px]">${baseDeals.length}</span>
+    </button>
+  `;
+
+  html += `
+    <button onclick="setDestinationFilter('__WISHLIST__')" class="px-3 py-1.5 rounded-lg transition flex items-center space-x-1.5 shrink-0 ${selectedDestination === '__WISHLIST__' ? 'bg-violet-500 text-white font-bold' : 'bg-slate-900 border border-violet-900/60 text-violet-300 hover:text-white hover:border-violet-600/70'}" title="Flights to countries marked Wishlist on your Travel Map (${wishlistCountriesCount})">
+      <i class="fa-solid fa-star text-[10px] ${selectedDestination === '__WISHLIST__' ? 'text-white' : 'text-violet-400'}"></i>
+      <span>Wishlist</span>
+      <span class="opacity-80 text-[11px]">${wishlistDealsCount}</span>
     </button>
   `;
 
@@ -794,12 +841,71 @@ function sortDealsList(deals, sortOption) {
   });
 }
 
+function buildWishlistBannerHtml(showDealsAction = false) {
+  const countries = wishlistCategoryData.countries || [];
+  if (countries.length === 0) {
+    return `
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 text-violet-200">
+          <i class="fa-solid fa-star text-violet-400"></i>
+          <span>No countries are on your Travel Map <strong>Wishlist</strong> yet. Mark countries as Wishlist on the Travel Map to automatically track flights here.</span>
+        </div>
+        <button onclick="switchTab('travel')" class="px-2.5 py-1 rounded-lg bg-violet-600/30 hover:bg-violet-600/50 text-violet-100 border border-violet-500/40 font-semibold transition shrink-0">
+          <i class="fa-solid fa-earth-europe mr-1"></i>Open Travel Map
+        </button>
+      </div>
+    `;
+  }
+
+  const chips = countries.map(c => {
+    const noAp = !c.has_airports;
+    return `
+      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full ${noAp ? 'bg-slate-900/70 text-slate-400 border border-slate-800' : 'bg-violet-950/80 text-violet-200 border border-violet-700/50'}" title="${noAp ? 'No commercial airport in dataset' : `Airports: ${(c.airports || []).join(', ')}`}">
+        <span>${escapeHtml(c.flag || '✈️')}</span>
+        <span>${escapeHtml(c.name)}</span>
+        ${c.deals_count > 0 ? `<span class="text-emerald-300 font-semibold">· ${c.deals_count}</span>` : (noAp ? '<span class="text-slate-500 text-[10px]">(no airport)</span>' : '')}
+      </span>
+    `;
+  }).join('');
+
+  return `
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+        <span class="text-violet-300 font-semibold flex items-center gap-1.5 mr-1">
+          <i class="fa-solid fa-star text-violet-400"></i>
+          <span>Travel Map Wishlist (${countries.length}):</span>
+        </span>
+        ${chips}
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button onclick="scanWishlistTargets()" class="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold transition">
+          <i class="fa-solid fa-rotate mr-1 text-[10px]"></i>Scan Wishlist
+        </button>
+        ${showDealsAction ? `<button onclick="openWishlistDeals()" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-violet-200 border border-violet-800/60 font-medium transition">View in Deals</button>` : ''}
+        <button onclick="switchTab('travel')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 transition">
+          Edit on Map
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 function renderDeals() {
   const container = document.getElementById('dealsContainer');
   const sortOption = document.getElementById('sortOption')?.value || 'best_live';
 
   const baseDeals = getBaseFilteredDeals();
   renderQuickFilterPills(baseDeals);
+
+  const wlBanner = document.getElementById('wishlistDealsBanner');
+  if (wlBanner) {
+    if (selectedDestination === '__WISHLIST__') {
+      wlBanner.innerHTML = buildWishlistBannerHtml(false);
+      wlBanner.classList.remove('hidden');
+    } else {
+      wlBanner.classList.add('hidden');
+    }
+  }
 
   const destFiltered = selectedDestination === '__PINNED__'
     ? masterDeals.filter(d => d.is_pinned)
@@ -815,6 +921,42 @@ function renderDeals() {
   if (badge) badge.textContent = visibleDeals.length;
 
   if (visibleDeals.length === 0) {
+    if (selectedDestination === '__WISHLIST__') {
+      const wlCountries = wishlistCategoryData.countries || [];
+      if (wlCountries.length === 0) {
+        container.innerHTML = `
+          <div class="py-14 text-center text-slate-400 bg-slate-900/30 rounded-xl border border-violet-900/40 space-y-2.5">
+            <i class="fa-solid fa-star text-2xl text-violet-400"></i>
+            <p class="text-sm text-slate-200 font-medium">Your Travel Map Wishlist is empty</p>
+            <p class="text-xs text-slate-500 max-w-md mx-auto">Click any country on the Travel Map and mark it as <span class="text-violet-300 font-medium">Wishlist</span> to automatically track flight deals to it here.</p>
+            <button onclick="switchTab('travel')" class="mt-2 px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold transition">
+              <i class="fa-solid fa-earth-europe mr-1.5"></i>Open Travel Map
+            </button>
+          </div>
+        `;
+      } else {
+        const hasSubFilters = Boolean(
+          selectedMonth ||
+          document.getElementById('filterWeekendOnly')?.checked ||
+          document.getElementById('filterVerifiedOnly')?.checked
+        );
+        container.innerHTML = `
+          <div class="py-14 text-center text-slate-400 bg-slate-900/30 rounded-xl border border-violet-900/40 space-y-2.5">
+            <i class="fa-solid fa-plane-departure text-2xl text-violet-400"></i>
+            <p class="text-sm text-slate-200 font-medium">No flights found yet for your Wishlist countries</p>
+            <p class="text-xs text-slate-500">Run a scan to fetch live fares for your ${wlCountries.length} wishlist ${wlCountries.length === 1 ? 'country' : 'countries'}.</p>
+            <div class="flex items-center justify-center gap-2 pt-1">
+              <button onclick="scanWishlistTargets()" class="px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold transition">
+                <i class="fa-solid fa-rotate mr-1.5"></i>Scan Wishlist Now
+              </button>
+              ${hasSubFilters ? `<button onclick="resetDealFilters()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-medium transition">Reset filters</button>` : ''}
+            </div>
+          </div>
+        `;
+      }
+      return;
+    }
+
     const hasFilters = Boolean(
       selectedDestination ||
       selectedMonth ||
@@ -832,7 +974,7 @@ function renderDeals() {
 
   const groups = {};
   for (const deal of visibleDeals) {
-    const groupKey = selectedDestination && selectedDestination !== '__PINNED__'
+    const groupKey = selectedDestination && selectedDestination !== '__PINNED__' && selectedDestination !== '__WISHLIST__'
       ? selectedDestination
       : deal.destination;
     if (!groups[groupKey]) groups[groupKey] = [];
@@ -1162,6 +1304,36 @@ async function openRouteTrend(destCode) {
 // -------------------------------------------------------------
 // Targets Management
 // -------------------------------------------------------------
+function setTargetCategory(category) {
+  selectedTargetCategory = category;
+  renderTargets();
+}
+
+async function scanWishlistTargets() {
+  const count = (wishlistCategoryData.countries || []).length;
+  setScanningState(true, count ? `Scanning flights for ${count} wishlist ${count === 1 ? 'country' : 'countries'}...` : 'Scanning wishlist countries...');
+  try {
+    const res = await fetch('/api/targets/wishlist/scan', { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Wishlist scan failed');
+    }
+    const result = await res.json();
+    await Promise.all([loadTargets(), loadWishlistCategory(), loadDeals(), loadRuns(), loadProviderStatus()]);
+    if (result.status === 'no_wishlist_countries') {
+      showToast('Mark countries as Wishlist on the Travel Map first', true);
+    } else if (result.status === 'no_scannable_targets') {
+      showToast('No enabled wishlist targets with commercial airports to scan', true);
+    } else {
+      showToast(`Wishlist scan complete: found ${result.deals_found || 0} deals across ${result.routes_scanned || 0} targets`);
+    }
+  } catch (err) {
+    showToast(err.message || 'Wishlist scan failed', true);
+  } finally {
+    setScanningState(false);
+  }
+}
+
 async function loadTargets() {
   try {
     const res = await fetch('/api/targets');
@@ -1177,71 +1349,180 @@ async function loadTargets() {
 
 function renderTargets() {
   const container = document.getElementById('targetsContainer');
+  const pillsEl = document.getElementById('targetCategoryPills');
+  const wlBanner = document.getElementById('wishlistTargetsBanner');
+  const wlFlightsEl = document.getElementById('wishlistTargetsFlights');
+  const scanWlBtn = document.getElementById('scanWishlistTargetsBtn');
+
   const activeCount = allTargets.filter(t => t.enabled).length;
   const badge = document.getElementById('tabTargetsBadge');
   if (badge) badge.textContent = activeCount;
 
-  if (!allTargets || allTargets.length === 0) {
-    container.innerHTML = `
-      <div class="col-span-full py-12 text-center text-slate-500 text-xs">
-        No destinations tracked yet. Click "Add Destination" to pick a city or country.
-      </div>
-    `;
-    return;
+  const customTargets = allTargets.filter(t => t.category !== 'wishlist');
+  const wishlistTargets = allTargets.filter(t => t.is_wishlist || t.category === 'wishlist');
+  const wlDeals = masterDeals.filter(d => dealMatchesSelectedDestination(d, '__WISHLIST__'));
+
+  if (scanWlBtn) {
+    scanWlBtn.classList.toggle('hidden', (wishlistCategoryData.countries || []).length === 0);
   }
 
-  const sorted = [...allTargets].sort((a, b) => a.destination_name.localeCompare(b.destination_name));
+  if (pillsEl) {
+    const pillCls = (active, violet = false) => active
+      ? (violet ? 'bg-violet-500 text-white font-bold' : 'bg-cyan-500 text-slate-950 font-bold')
+      : (violet ? 'bg-slate-900 border border-violet-900/60 text-violet-300 hover:text-white hover:border-violet-600/70' : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700');
+    pillsEl.innerHTML = `
+      <button onclick="setTargetCategory('all')" class="px-3 py-1.5 rounded-lg transition inline-flex items-center gap-1.5 ${pillCls(selectedTargetCategory === 'all')}">
+        <span>All</span><span class="opacity-75 text-[11px]">${allTargets.length}</span>
+      </button>
+      <button onclick="setTargetCategory('custom')" class="px-3 py-1.5 rounded-lg transition inline-flex items-center gap-1.5 ${pillCls(selectedTargetCategory === 'custom')}">
+        <span>Custom</span><span class="opacity-75 text-[11px]">${customTargets.length}</span>
+      </button>
+      <button onclick="setTargetCategory('wishlist')" class="px-3 py-1.5 rounded-lg transition inline-flex items-center gap-1.5 ${pillCls(selectedTargetCategory === 'wishlist', true)}">
+        <i class="fa-solid fa-star text-[10px]"></i>
+        <span>Wishlist</span><span class="opacity-80 text-[11px]">${wishlistTargets.length}</span>
+      </button>
+    `;
+  }
 
-  container.innerHTML = sorted.map(t => {
-    const isCountry = t.kind === 'country';
-    const sub = isCountry ? `Top 3 cities: ${t.cities_summary}` : `${t.destination_code}`;
-    const windowStr = (t.date_from || t.date_to)
-      ? `${t.date_from ? formatShortDate(t.date_from) : 'Now'} – ${t.date_to ? formatShortDate(t.date_to) : `+${t.window_months}m`}`
-      : `${t.window_months}m`;
-    const wkNote = t.weekends_only ? ' · Weekends' : '';
-    const tPax = Math.max(1, parseInt(t.adults || 1, 10));
-    const paxNote = tPax > 1 ? ` · ${tPax} adults` : '';
-    const typicalNote = t.typical_median ? ` · typical ~€${Number(t.typical_median).toFixed(0)}/pp` : '';
-    return `
-      <div class="bg-slate-900/75 border ${t.enabled ? 'border-slate-800' : 'border-slate-900 opacity-55'} rounded-xl p-4 flex flex-col justify-between space-y-3">
-        <div class="flex items-start justify-between gap-2">
-          <div class="min-w-0">
-            <div class="flex items-center gap-1.5">
-              <span>${t.flag || '✈️'}</span>
-              <span class="text-sm font-bold text-white truncate">${escapeHtml(t.destination_name)}</span>
-            </div>
-            <p class="text-[11px] text-slate-500 mt-0.5 truncate">${escapeHtml(sub)}${escapeHtml(typicalNote)}</p>
-          </div>
-          <button onclick="toggleTarget(${t.id})" class="${t.enabled ? 'text-cyan-400' : 'text-slate-600'} hover:text-cyan-300 transition shrink-0" title="${t.enabled ? 'Pause tracking' : 'Resume tracking'}">
-            <i class="fa-solid ${t.enabled ? 'fa-toggle-on' : 'fa-toggle-off'} text-lg"></i>
+  if (wlBanner) {
+    if (selectedTargetCategory === 'wishlist') {
+      wlBanner.innerHTML = buildWishlistBannerHtml(true);
+      wlBanner.classList.remove('hidden');
+    } else {
+      wlBanner.classList.add('hidden');
+    }
+  }
+
+  const visibleTargets = selectedTargetCategory === 'wishlist'
+    ? wishlistTargets
+    : (selectedTargetCategory === 'custom' ? customTargets : allTargets);
+
+  if (!visibleTargets || visibleTargets.length === 0) {
+    if (selectedTargetCategory === 'wishlist') {
+      container.innerHTML = `
+        <div class="col-span-full py-10 text-center text-slate-400 bg-slate-900/30 rounded-xl border border-violet-900/40 space-y-2">
+          <i class="fa-solid fa-star text-xl text-violet-400"></i>
+          <p class="text-sm text-slate-200 font-medium">No Wishlist country targets yet</p>
+          <p class="text-xs text-slate-500">Mark countries as <span class="text-violet-300 font-medium">Wishlist</span> on the Travel Map and they will appear here automatically.</p>
+          <button onclick="switchTab('travel')" class="mt-1 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold transition">
+            <i class="fa-solid fa-earth-europe mr-1.5"></i>Open Travel Map
           </button>
         </div>
+      `;
+    } else {
+      container.innerHTML = `
+        <div class="col-span-full py-12 text-center text-slate-500 text-xs">
+          No destinations tracked yet. Click "Add Destination" to pick a city or country.
+        </div>
+      `;
+    }
+  } else {
+    const sorted = [...visibleTargets].sort((a, b) => a.destination_name.localeCompare(b.destination_name));
 
-        <p class="text-xs text-slate-300">
-          <span class="font-semibold text-emerald-400">≤ €${Number(t.max_price).toFixed(0)}/pp</span>${escapeHtml(paxNote)}
-          <span class="text-slate-600 mx-1">·</span>
-          ${t.min_nights}–${t.max_nights}n
-          <span class="text-slate-600 mx-1">·</span>
-          ${escapeHtml(windowStr)}${wkNote}${t.direct_only ? '' : ' · any stops'}
-        </p>
-
-        <div class="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs">
-          <div class="flex items-center space-x-3">
-            <button onclick="runSingleTargetScan(${t.id}, '${escapeHtml(t.destination_name)}', true)" class="text-cyan-400 hover:text-cyan-300 transition">
-              Scan
-            </button>
-            <button onclick="runGoogleCalendarScan(${t.id}, '${escapeHtml(t.destination_name)}')" class="text-blue-400 hover:text-blue-300 transition" title="Spend 1 Google credit to pull 60 days of live all-airline fares (Wizz Air, Ryanair, etc.)">
-              Google Cal (1cr)
+    container.innerHTML = sorted.map(t => {
+      const isCountry = t.kind === 'country';
+      const sub = isCountry ? `Top cities: ${t.cities_summary}` : `${t.destination_code}`;
+      const windowStr = (t.date_from || t.date_to)
+        ? `${t.date_from ? formatShortDate(t.date_from) : 'Now'} – ${t.date_to ? formatShortDate(t.date_to) : `+${t.window_months}m`}`
+        : `${t.window_months}m`;
+      const wkNote = t.weekends_only ? ' · Weekends' : '';
+      const tPax = Math.max(1, parseInt(t.adults || 1, 10));
+      const paxNote = tPax > 1 ? ` · ${tPax} adults` : '';
+      const typicalNote = t.typical_median ? ` · typical ~€${Number(t.typical_median).toFixed(0)}/pp` : '';
+      const targetDeals = masterDeals.filter(d => dealMatchesSelectedDestination(d, t.destination_code));
+      const cheapest = targetDeals.length ? Math.min(...targetDeals.map(d => d.price)) * tPax : null;
+      const wlBadge = t.is_wishlist
+        ? `<span class="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-violet-950/80 text-violet-300 border border-violet-700/50 inline-flex items-center gap-1 shrink-0"><i class="fa-solid fa-star text-[8px]"></i>Wishlist</span>`
+        : '';
+      return `
+        <div class="bg-slate-900/75 border ${t.is_wishlist && t.enabled ? 'border-violet-800/60' : (t.enabled ? 'border-slate-800' : 'border-slate-900 opacity-55')} rounded-xl p-4 flex flex-col justify-between space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span>${t.flag || '✈️'}</span>
+                <span class="text-sm font-bold text-white truncate">${escapeHtml(t.destination_name)}</span>
+                ${wlBadge}
+              </div>
+              <p class="text-[11px] text-slate-500 mt-0.5 truncate">${escapeHtml(sub)}${escapeHtml(typicalNote)}</p>
+            </div>
+            <button onclick="toggleTarget(${t.id})" class="${t.enabled ? 'text-cyan-400' : 'text-slate-600'} hover:text-cyan-300 transition shrink-0" title="${t.enabled ? 'Pause tracking' : 'Resume tracking'}">
+              <i class="fa-solid ${t.enabled ? 'fa-toggle-on' : 'fa-toggle-off'} text-lg"></i>
             </button>
           </div>
-          <div class="flex items-center space-x-3">
-            <button onclick="openTargetModalById(${t.id})" class="text-slate-400 hover:text-white transition">Edit</button>
-            <button onclick="deleteTarget(${t.id})" class="text-rose-400/80 hover:text-rose-400 transition">Remove</button>
+
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <p class="text-slate-300">
+              <span class="font-semibold text-emerald-400">≤ €${Number(t.max_price).toFixed(0)}/pp</span>${escapeHtml(paxNote)}
+              <span class="text-slate-600 mx-1">·</span>
+              ${t.min_nights}–${t.max_nights}n
+              <span class="text-slate-600 mx-1">·</span>
+              ${escapeHtml(windowStr)}${wkNote}${t.direct_only ? '' : ' · any stops'}
+            </p>
+            ${cheapest !== null ? `<button onclick="setDestinationFilter('${escapeHtml(t.destination_code)}'); switchTab('deals');" class="shrink-0 px-2 py-0.5 rounded-full bg-emerald-950/70 hover:bg-emerald-900/70 text-emerald-300 border border-emerald-800/50 text-[11px] font-semibold transition" title="View discovered deals">${targetDeals.length} · from €${cheapest.toFixed(0)}</button>` : ''}
+          </div>
+
+          <div class="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs">
+            <div class="flex items-center space-x-3">
+              <button onclick="runSingleTargetScan(${t.id}, '${escapeHtml(t.destination_name)}', true)" class="text-cyan-400 hover:text-cyan-300 transition">
+                Scan
+              </button>
+              <button onclick="runGoogleCalendarScan(${t.id}, '${escapeHtml(t.destination_name)}')" class="text-blue-400 hover:text-blue-300 transition" title="Spend 1 Google credit to pull 60 days of live all-airline fares (Wizz Air, Ryanair, etc.)">
+                Google Cal (1cr)
+              </button>
+            </div>
+            <div class="flex items-center space-x-3">
+              <button onclick="openTargetModalById(${t.id})" class="text-slate-400 hover:text-white transition">Edit</button>
+              <button onclick="deleteTarget(${t.id})" class="text-rose-400/80 hover:text-rose-400 transition">Remove</button>
+            </div>
           </div>
         </div>
-      </div>
-    `;
-  }).join('');
+      `;
+    }).join('');
+  }
+
+  // When viewing the Wishlist category inside Targets, display discovered flights for wishlist countries right below
+  if (wlFlightsEl) {
+    if (selectedTargetCategory === 'wishlist' && (wishlistCategoryData.countries || []).length > 0) {
+      wlFlightsEl.classList.remove('hidden');
+      const sortedWlDeals = sortDealsList(wlDeals, 'best_live');
+      if (sortedWlDeals.length === 0) {
+        wlFlightsEl.innerHTML = `
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-semibold uppercase tracking-wide text-violet-300 flex items-center gap-1.5">
+              <i class="fa-solid fa-plane-up text-violet-400"></i>
+              <span>Flights to Wishlist Countries</span>
+            </h3>
+          </div>
+          <div class="py-8 text-center text-xs text-slate-400 bg-slate-900/30 rounded-xl border border-slate-800/80 space-y-2">
+            <p>No flights discovered for your wishlist countries yet.</p>
+            <button onclick="scanWishlistTargets()" class="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold transition">
+              <i class="fa-solid fa-rotate mr-1.5 text-[10px]"></i>Scan Wishlist Now
+            </button>
+          </div>
+        `;
+      } else {
+        const previewDeals = sortedWlDeals.slice(0, 12);
+        wlFlightsEl.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wide text-violet-300 flex items-center gap-1.5">
+              <i class="fa-solid fa-plane-up text-violet-400"></i>
+              <span>Flights to Wishlist Countries</span>
+              <span class="px-1.5 py-0.5 rounded-full bg-violet-950/80 text-violet-200 text-[10px]">${sortedWlDeals.length}</span>
+            </h3>
+            <button onclick="openWishlistDeals()" class="text-xs text-cyan-400 hover:text-cyan-300 font-medium transition">
+              Open full Wishlist filter in Deals &rarr;
+            </button>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            ${previewDeals.map(d => renderDealCard(d)).join('')}
+          </div>
+        `;
+      }
+    } else {
+      wlFlightsEl.classList.add('hidden');
+      wlFlightsEl.innerHTML = '';
+    }
+  }
 }
 
 async function runGoogleCalendarScan(targetId, label) {
@@ -1301,13 +1582,21 @@ async function toggleTarget(id) {
 }
 
 async function deleteTarget(id) {
-  if (!confirm('Remove this destination target?')) return;
+  const target = allTargets.find(t => t.id === id);
+  const promptMsg = target?.category === 'wishlist'
+    ? `Remove ${target.destination_name} from Wishlist targets and your Travel Map wishlist?`
+    : 'Remove this destination target?';
+  if (!confirm(promptMsg)) return;
   try {
     const res = await fetch(`/api/targets/${id}`, { method: 'DELETE' });
     if (!res.ok) throw new Error('Failed to remove target');
+    const result = await res.json().catch(() => ({}));
     if (selectedDestination) selectedDestination = '';
-    await Promise.all([loadTargets(), loadDeals()]);
-    showToast('Destination removed');
+    await Promise.all([loadTargets(), loadWishlistCategory(), loadDeals()]);
+    if (result.removed_from_wishlist && window.TravelMap?.reloadSummary) {
+      window.TravelMap.reloadSummary();
+    }
+    showToast(result.removed_from_wishlist ? 'Removed from Wishlist targets & Travel Map' : 'Destination removed');
   } catch (err) {
     showToast('Failed to remove target', true);
   }

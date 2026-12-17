@@ -86,6 +86,7 @@ DEFAULT_SEARCH_TARGETS = [
 # Additive column definitions for seamless in-place SQLite upgrades
 _SQLITE_COLUMN_MIGRATIONS = {
     "search_targets": [
+        ("category", "VARCHAR(20) NOT NULL DEFAULT 'custom'"),
         ("direct_only", "BOOLEAN NOT NULL DEFAULT 1"),
         ("adults", "INTEGER NOT NULL DEFAULT 1"),
         ("date_from", "DATE"),

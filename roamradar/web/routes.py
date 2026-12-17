@@ -15,11 +15,13 @@ from roamradar.config import settings
 from roamradar.core.airports import (
     get_airport_label,
     get_google_flights_arrival_id,
+    get_target_country_code,
     get_target_metadata,
     resolve_location_input,
     search_locations,
 )
 from roamradar.core.models import FlightDeal, SearchTarget
+from roamradar.core.world_data import get_country, get_top_airports_for_country
 from roamradar.db.database import SessionLocal
 from roamradar.db.repository import (
     delete_target,
@@ -41,7 +43,8 @@ from roamradar.db.repository import (
     upsert_route_monthly_baseline,
     upsert_target,
 )
-from roamradar.db.schema import DiscoveredDealORM
+from roamradar.db.schema import CountryVisitORM, DiscoveredDealORM
+from roamradar.db.travel_repository import get_wishlist_country_codes, sync_wishlist_targets
 from roamradar.providers.ryanair import RyanairDirectProvider
 from roamradar.providers.serpapi import SerpApiGoogleFlightsProvider
 
@@ -99,7 +102,11 @@ def _rewrite_booking_url_adults(url: Optional[str], adults: int) -> Optional[str
     return url
 
 
-def target_to_dict(t, monthly_baselines: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+def target_to_dict(
+    t,
+    monthly_baselines: Optional[List[Dict[str, Any]]] = None,
+    wishlist_codes: Optional[set] = None,
+) -> Dict[str, Any]:
     meta = get_target_metadata(t.destination_code)
     baselines = monthly_baselines if monthly_baselines is not None else []
     typical_median = (
@@ -107,10 +114,17 @@ def target_to_dict(t, monthly_baselines: Optional[List[Dict[str, Any]]] = None) 
         if baselines
         else None
     )
+    country_code = meta.get("country_code") or get_target_country_code(t.destination_code)
+    category = getattr(t, "category", "custom") or "custom"
+    wl = wishlist_codes or set()
+    is_wishlist = category == "wishlist" or (country_code in wl if country_code else False)
     return {
         "id": t.id,
         "destination_code": t.destination_code,
         "destination_name": t.destination_name,
+        "category": category,
+        "country_code": country_code,
+        "is_wishlist": is_wishlist,
         "kind": meta.get("kind", "city"),
         "flag": meta.get("flag", "✈️"),
         "cities_summary": meta.get("cities_summary", t.destination_name),
@@ -147,6 +161,7 @@ def deal_to_dict(
     d,
     baselines_map: Optional[Dict[tuple, Dict[str, Any]]] = None,
     adults: Optional[int] = None,
+    wishlist_codes: Optional[set] = None,
 ) -> Dict[str, Any]:
     pax = max(1, min(9, int(adults if adults is not None else getattr(d, "adults", 1) or 1)))
     orig_ap = (getattr(d, "origin_airport", None) or d.origin).upper()
@@ -182,6 +197,13 @@ def deal_to_dict(
     )
 
     dest_meta = get_target_metadata(dest_ap)
+    dest_country_code = (
+        dest_meta.get("country_code")
+        or get_target_country_code(dest_ap)
+        or get_target_country_code(d.destination)
+    )
+    dest_country_info = get_country(dest_country_code) if dest_country_code else None
+    is_wishlist = bool(dest_country_code and wishlist_codes and dest_country_code in wishlist_codes)
 
     typical_month_price: Optional[float] = None
     vs_typical_pct: Optional[int] = None
@@ -209,7 +231,12 @@ def deal_to_dict(
         "destination_airport": dest_ap,
         "destination_airport_name": get_airport_label(dest_ap),
         "destination_city_name": dest_meta.get("name", get_airport_label(dest_ap)),
+        "destination_country_code": dest_country_code,
+        "destination_country_name": (
+            dest_country_info.get("name") if dest_country_info else dest_meta.get("country")
+        ),
         "destination_flag": dest_meta.get("flag", "✈️"),
+        "is_wishlist": is_wishlist,
         "departure_date": dep_str,
         "return_date": ret_str,
         "outbound_departure_time": getattr(d, "outbound_departure_time", None),
@@ -297,21 +324,161 @@ def suggest_locations(
 
 @router.get("/api/targets")
 def list_targets(
-    request: Request, db: Session = Depends(get_db_session)
+    request: Request,
+    category: Optional[str] = Query(None, max_length=20),
+    db: Session = Depends(get_db_session),
 ) -> List[Dict[str, Any]]:
-    """Return all search targets enriched with unfiltered monthly median baselines."""
+    """Return all search targets (auto-syncing Travel Map wishlist countries) enriched with baselines."""
     engine = getattr(request.app.state, "engine", None)
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    sync_wishlist_targets(db, origin=origin)
+    wishlist_codes = get_wishlist_country_codes(db)
     targets = get_all_targets(db)
-    return [
+    serialized = [
         target_to_dict(
             t,
             monthly_baselines=get_monthly_baselines_for_destination(
                 db, t.destination_code, origin=origin
             ),
+            wishlist_codes=wishlist_codes,
         )
         for t in targets
     ]
+    if category == "wishlist":
+        return [t for t in serialized if t["is_wishlist"]]
+    if category == "custom":
+        return [t for t in serialized if t["category"] != "wishlist"]
+    return serialized
+
+
+@router.get("/api/targets/wishlist")
+def get_wishlist_category(
+    request: Request, db: Session = Depends(get_db_session)
+) -> Dict[str, Any]:
+    """Return Travel Map wishlist countries, synced wishlist targets, and all matching flight deals."""
+    engine = getattr(request.app.state, "engine", None)
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    sync_wishlist_targets(db, origin=origin)
+    wishlist_codes = get_wishlist_country_codes(db)
+
+    all_targets = get_all_targets(db)
+    targets_by_id = {t.id: t for t in all_targets}
+    baselines_map = get_monthly_baselines_map(db, origin=origin)
+
+    wishlist_targets = []
+    target_by_country: Dict[str, Dict[str, Any]] = {}
+    for t in all_targets:
+        td = target_to_dict(
+            t,
+            monthly_baselines=get_monthly_baselines_for_destination(
+                db, t.destination_code, origin=origin
+            ),
+            wishlist_codes=wishlist_codes,
+        )
+        if td["is_wishlist"]:
+            wishlist_targets.append(td)
+            if td["destination_code"] in wishlist_codes:
+                target_by_country[td["destination_code"]] = td
+
+    raw_deals = get_deals(db, include_expired=False, limit=500)
+    wishlist_deals = []
+    deals_by_country: Dict[str, List[Dict[str, Any]]] = {}
+    for d in raw_deals:
+        pax = (
+            int(getattr(targets_by_id[d.target_id], "adults", 1) or 1)
+            if d.target_id and d.target_id in targets_by_id
+            else int(getattr(d, "adults", 1) or 1)
+        )
+        dd = deal_to_dict(d, baselines_map=baselines_map, adults=pax, wishlist_codes=wishlist_codes)
+        if dd["is_wishlist"]:
+            wishlist_deals.append(dd)
+            cc = dd["destination_country_code"]
+            if cc:
+                deals_by_country.setdefault(cc, []).append(dd)
+
+    countries = []
+    for code in sorted(wishlist_codes):
+        meta = get_country(code) or {}
+        top_airports = get_top_airports_for_country(code, limit=3)
+        c_deals = deals_by_country.get(code, [])
+        t_info = target_by_country.get(code)
+        countries.append(
+            {
+                "code": code,
+                "name": meta.get("name", code),
+                "flag": meta.get("flag", "✈️"),
+                "continent": meta.get("continent"),
+                "airports": top_airports,
+                "has_airports": bool(top_airports),
+                "target_id": t_info["id"] if t_info else None,
+                "deals_count": len(c_deals),
+                "cheapest_price": min((x["price"] for x in c_deals), default=None),
+            }
+        )
+    countries.sort(key=lambda c: c["name"])
+
+    return {
+        "countries": countries,
+        "targets": wishlist_targets,
+        "deals": wishlist_deals,
+    }
+
+
+@router.post("/api/targets/wishlist/scan")
+async def scan_wishlist_targets(
+    request: Request,
+    verify: bool = Query(False),
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Sync and scan all enabled targets corresponding to Travel Map wishlist countries."""
+    engine = getattr(request.app.state, "engine", None)
+    if not engine:
+        raise HTTPException(status_code=503, detail="MonitoringEngine is not initialized")
+    if engine.is_scanning:
+        raise HTTPException(status_code=409, detail="A scan is already in progress.")
+
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN)
+    sync_wishlist_targets(db, origin=origin)
+    wishlist_codes = get_wishlist_country_codes(db)
+
+    if not wishlist_codes:
+        return {
+            "status": "no_wishlist_countries",
+            "routes_scanned": 0,
+            "deals_found": 0,
+            "wishlist_countries": [],
+        }
+
+    target_ids = [
+        t.id
+        for t in get_all_targets(db)
+        if t.enabled
+        and (
+            getattr(t, "category", "custom") == "wishlist"
+            or get_target_country_code(t.destination_code) in wishlist_codes
+        )
+    ]
+
+    if not target_ids:
+        return {
+            "status": "no_scannable_targets",
+            "routes_scanned": 0,
+            "deals_found": 0,
+            "wishlist_countries": sorted(wishlist_codes),
+        }
+
+    summary = await engine.run_scan(verify=verify, target_ids_filter=target_ids)
+    if summary.get("status") == "already_running":
+        raise HTTPException(status_code=409, detail="A scan is already in progress.")
+
+    return {
+        "run_id": summary.get("run_id"),
+        "status": summary.get("status"),
+        "routes_scanned": summary.get("routes_scanned", 0),
+        "deals_found": summary.get("deals_found", 0),
+        "verifications_used": summary.get("verifications_used", 0),
+        "wishlist_countries": sorted(wishlist_codes),
+    }
 
 
 @router.post("/api/targets")
@@ -346,16 +513,26 @@ def create_or_update_target(
     data["destination_name"] = resolved["destination_name"]
 
     target = upsert_target(db, data)
-    return target_to_dict(target)
+    return target_to_dict(target, wishlist_codes=get_wishlist_country_codes(db))
 
 
 @router.delete("/api/targets/{target_id}")
 def remove_target(target_id: int, db: Session = Depends(get_db_session)) -> Dict[str, Any]:
-    """Delete a search target by ID."""
+    """Delete a search target by ID (clearing Travel Map wishlist status if it was an auto-synced wishlist target)."""
+    target = get_target_by_id(db, target_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Target not found")
+    was_wishlist = getattr(target, "category", "custom") == "wishlist"
+    dest_code = target.destination_code.upper()
     deleted = delete_target(db, target_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Target not found")
-    return {"status": "success", "deleted_id": target_id}
+    if was_wishlist:
+        visit = db.get(CountryVisitORM, dest_code)
+        if visit and visit.status == "wishlist":
+            db.delete(visit)
+            db.commit()
+    return {"status": "success", "deleted_id": target_id, "removed_from_wishlist": was_wishlist}
 
 
 @router.patch("/api/targets/{target_id}/toggle")
@@ -364,7 +541,7 @@ def toggle_target(target_id: int, db: Session = Depends(get_db_session)) -> Dict
     updated = toggle_target_enabled(db, target_id)
     if not updated:
         raise HTTPException(status_code=404, detail="Target not found")
-    return target_to_dict(updated)
+    return target_to_dict(updated, wishlist_codes=get_wishlist_country_codes(db))
 
 
 @router.post("/api/targets/{target_id}/scan")
@@ -498,17 +675,19 @@ def list_deals(
     verified_only: bool = False,
     direct_only: bool = False,
     pinned_only: bool = False,
+    wishlist_only: bool = False,
     source: Optional[str] = None,
     include_expired: bool = False,
     adults: Optional[int] = Query(None, ge=1, le=9),
     limit: int = Query(200, ge=1, le=500),
     db: Session = Depends(get_db_session),
 ) -> List[Dict[str, Any]]:
-    """Return discovered flight deals enriched with monthly medians and per-target passenger totals."""
+    """Return discovered flight deals enriched with monthly medians, passenger totals, and wishlist status."""
     engine = getattr(request.app.state, "engine", None)
     origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
     baselines_map = get_monthly_baselines_map(db, origin=origin)
     targets_by_id = {t.id: t for t in get_all_targets(db)}
+    wishlist_codes = get_wishlist_country_codes(db)
     deals = get_deals(
         db,
         destination=destination,
@@ -527,7 +706,15 @@ def list_deals(
             pax = int(getattr(targets_by_id[d.target_id], "adults", 1) or 1)
         else:
             pax = int(getattr(d, "adults", 1) or 1)
-        out.append(deal_to_dict(d, baselines_map=baselines_map, adults=pax))
+        dd = deal_to_dict(
+            d,
+            baselines_map=baselines_map,
+            adults=pax,
+            wishlist_codes=wishlist_codes,
+        )
+        if wishlist_only and not dd["is_wishlist"]:
+            continue
+        out.append(dd)
     return out
 
 

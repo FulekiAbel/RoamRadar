@@ -21,6 +21,7 @@ from roamradar.providers.ryanair import RyanairDirectProvider
 from roamradar.providers.serpapi import SerpApiGoogleFlightsProvider
 from roamradar.providers.travelpayouts import TravelpayoutsDataApiProvider
 from roamradar.web.routes import router
+from roamradar.web.travel_routes import travel_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -133,6 +134,7 @@ def create_app() -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(router)
+    app.include_router(travel_router)
 
     return app
 

@@ -108,13 +108,18 @@ def upsert_target(db: Session, target_data: dict) -> SearchTargetORM:
 
     if existing:
         for key, val in target_data.items():
+            if key == "category" and val is None:
+                continue
             if hasattr(existing, key):
                 setattr(existing, key, val)
         existing.destination_code = dest_code
         existing.updated_at = datetime.now(timezone.utc)
         target = existing
     else:
-        target_dict = {**target_data, "destination_code": dest_code}
+        target_dict = {
+            k: v for k, v in target_data.items() if not (k == "category" and v is None)
+        }
+        target_dict["destination_code"] = dest_code
         target = SearchTargetORM(**target_dict)
         db.add(target)
 

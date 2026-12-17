@@ -339,14 +339,26 @@ def _norm(text: str) -> str:
 
 
 def is_country_target(code: str) -> bool:
-    """Return True if the target code represents a country in COUNTRY_CATALOG."""
-    return (code or "").strip().upper() in COUNTRY_CATALOG
+    """Return True if the target code represents a country in COUNTRY_CATALOG or world_countries."""
+    c = (code or "").strip().upper()
+    if c in COUNTRY_CATALOG:
+        return True
+    if len(c) == 2:
+        from roamradar.core.world_data import get_country
+        return get_country(c) is not None
+    return False
 
 
 def get_country_top_cities(country_code: str) -> List[str]:
-    """Return the top 3 city codes for a country target."""
-    meta = COUNTRY_CATALOG.get((country_code or "").strip().upper())
-    return list(meta["top_cities"]) if meta else []
+    """Return the top 3 city/airport codes for a country target."""
+    code = (country_code or "").strip().upper()
+    meta = COUNTRY_CATALOG.get(code)
+    if meta:
+        return list(meta["top_cities"])
+    if len(code) == 2:
+        from roamradar.core.world_data import get_top_airports_for_country
+        return get_top_airports_for_country(code, limit=3)
+    return []
 
 
 def get_travelpayouts_destinations_for_target(target_code: str) -> List[str]:
@@ -356,8 +368,9 @@ def get_travelpayouts_destinations_for_target(target_code: str) -> List[str]:
     For a city/airport target (e.g. 'LON', 'FCO'), returns [target_code].
     """
     code = (target_code or "").strip().upper()
-    if code in COUNTRY_CATALOG:
-        return list(COUNTRY_CATALOG[code]["top_cities"])
+    if is_country_target(code):
+        top = get_country_top_cities(code)
+        return top if top else [code]
     return [code]
 
 
@@ -371,9 +384,29 @@ def get_airports_for_target(target_code: str) -> List[str]:
                 if ap not in airports:
                     airports.append(ap)
         return airports
+    if len(code) == 2 and is_country_target(code):
+        from roamradar.core.world_data import get_top_airports_for_country
+        top = get_top_airports_for_country(code, limit=3)
+        return top if top else [code]
     if code in CITY_AIRPORTS:
         return list(CITY_AIRPORTS[code])
     return [code]
+
+
+def get_target_country_code(code: Optional[str]) -> Optional[str]:
+    """Resolve any target, city, or airport code to its uppercase ISO alpha-2 country code."""
+    c = (code or "").strip().upper()
+    if not c:
+        return None
+    if is_country_target(c):
+        return c
+    if c in CITY_CATALOG:
+        return CITY_CATALOG[c].get("country_code")
+    for meta in CITY_CATALOG.values():
+        if c in meta.get("airports", []):
+            return meta.get("country_code")
+    from roamradar.core.world_data import get_airport_country_code
+    return get_airport_country_code(c)
 
 
 def get_target_metadata(target_code: str) -> Dict[str, Any]:
@@ -391,6 +424,7 @@ def get_target_metadata(target_code: str) -> Dict[str, Any]:
         return {
             "kind": "country",
             "code": code,
+            "country_code": code,
             "name": meta["name"],
             "flag": meta["flag"],
             "top_cities": top_cities,
@@ -401,11 +435,41 @@ def get_target_metadata(target_code: str) -> Dict[str, Any]:
             "airports": get_airports_for_target(code),
         }
 
+    if len(code) == 2:
+        from roamradar.core.world_data import get_airport, get_country, get_top_airports_for_country
+        world_country = get_country(code)
+        if world_country:
+            top_airports = get_top_airports_for_country(code, limit=3)
+            city_names = []
+            city_labels = []
+            for ap_code in top_airports:
+                ap = get_airport(ap_code)
+                city_label = (ap.get("city") if ap else None) or ap_code
+                if city_label not in city_names:
+                    city_names.append(city_label)
+                city_labels.append(f"{city_label} ({ap_code})")
+            return {
+                "kind": "country",
+                "code": code,
+                "country_code": code,
+                "name": world_country["name"],
+                "flag": world_country.get("flag", "✈️"),
+                "top_cities": top_airports,
+                "cities_summary": ", ".join(city_names) if city_names else world_country["name"],
+                "subtitle": (
+                    f"Top {len(top_airports)} airports: {', '.join(city_labels)}"
+                    if city_labels
+                    else "No commercial airports"
+                ),
+                "airports": top_airports,
+            }
+
     if code in CITY_CATALOG:
         meta = CITY_CATALOG[code]
         return {
             "kind": "city",
             "code": code,
+            "country_code": meta["country_code"],
             "name": f"{meta['name']}, {meta['country']}",
             "city": meta["name"],
             "country": meta["country"],
@@ -423,6 +487,7 @@ def get_target_metadata(target_code: str) -> Dict[str, Any]:
             return {
                 "kind": "city",
                 "code": code,
+                "country_code": meta["country_code"],
                 "name": f"{label}, {meta['country']}",
                 "city": label,
                 "country": meta["country"],
@@ -433,9 +498,30 @@ def get_target_metadata(target_code: str) -> Dict[str, Any]:
                 "airports": [code],
             }
 
+    from roamradar.core.world_data import get_airport, get_country
+    world_ap = get_airport(code)
+    if world_ap:
+        world_country = get_country(world_ap.get("country_code")) or {}
+        city_name = world_ap.get("city") or world_ap.get("name") or code
+        country_name = world_country.get("name") or world_ap.get("country_code") or ""
+        return {
+            "kind": "city",
+            "code": code,
+            "country_code": world_ap.get("country_code"),
+            "name": f"{city_name}, {country_name}" if country_name else city_name,
+            "city": city_name,
+            "country": country_name,
+            "flag": world_country.get("flag", "✈️"),
+            "top_cities": [code],
+            "cities_summary": city_name,
+            "subtitle": f"Airport: {code}",
+            "airports": [code],
+        }
+
     return {
         "kind": "city",
         "code": code,
+        "country_code": None,
         "name": AIRPORT_NAMES.get(code, code),
         "flag": "✈️",
         "top_cities": [code],
@@ -621,8 +707,10 @@ def airport_matches_target(
         return True
 
     # Also check city codes inside a country target (e.g. deal.destination == 'MIL' for target 'IT')
-    if target_upper in COUNTRY_CATALOG:
-        if dest_upper in set(COUNTRY_CATALOG[target_upper]["top_cities"]):
+    if is_country_target(target_upper):
+        if dest_upper in set(get_country_top_cities(target_upper)):
+            return True
+        if get_target_country_code(ap_upper or dest_upper) == target_upper:
             return True
 
     return False
@@ -635,7 +723,7 @@ def get_google_flights_arrival_id(
     ap = (destination_airport or "").strip().upper()
     dest = (destination or "").strip().upper()
 
-    if ap and ap not in METRO_ONLY_CODES and ap not in COUNTRY_CATALOG:
+    if ap and ap not in METRO_ONLY_CODES and not is_country_target(ap):
         return ap
 
     airports = get_airports_for_target(dest)
@@ -654,4 +742,8 @@ def get_airport_label(code: Optional[str]) -> str:
         return AIRPORT_NAMES[c]
     if c in CITY_CATALOG:
         return CITY_CATALOG[c]["name"]
+    from roamradar.core.world_data import get_airport
+    ap = get_airport(c)
+    if ap:
+        return ap.get("city") or ap.get("name") or c
     return c

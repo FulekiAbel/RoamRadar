@@ -28,6 +28,7 @@ class SearchTargetORM(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     destination_code: Mapped[str] = mapped_column(String(10), index=True, unique=True, nullable=False)
     destination_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    category: Mapped[str] = mapped_column(String(20), default="custom", nullable=False)  # custom | wishlist
     max_price: Mapped[float] = mapped_column(Float, nullable=False)
     min_nights: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     max_nights: Mapped[int] = mapped_column(Integer, default=7, nullable=False)
@@ -159,6 +160,47 @@ class CheckRunORM(Base):
     new_qualifying_deals: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="running", nullable=False)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class LoggedFlightORM(Base):
+    """A personal flight the user has taken (Travel Map flight log)."""
+
+    __tablename__ = "logged_flights"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    origin_iata: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    destination_iata: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    flight_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    return_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    is_round_trip: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    airline: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    distance_km: Mapped[float] = mapped_column(Float, nullable=False)  # single leg, Haversine
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
+class CountryVisitORM(Base):
+    """Per-country travel status: visited, lived or wishlist (manual or auto-derived from flights)."""
+
+    __tablename__ = "country_visits"
+
+    country_code: Mapped[str] = mapped_column(String(2), primary_key=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)  # visited | lived | wishlist
+    source: Mapped[str] = mapped_column(String(20), default="manual", nullable=False)  # manual | auto_flight
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
 
 
 class AppSettingORM(Base):

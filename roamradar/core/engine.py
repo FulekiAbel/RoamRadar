@@ -68,9 +68,12 @@ class MonitoringEngine:
         return self._scan_lock.locked()
 
     async def run_scan(
-        self, verify: bool = False, target_id_filter: Optional[int] = None
+        self,
+        verify: bool = False,
+        target_id_filter: Optional[int] = None,
+        target_ids_filter: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
-        """Execute a monitoring sweep across all active targets (or a single target when target_id_filter is set)."""
+        """Execute a monitoring sweep across all active targets (or a filtered subset)."""
         if self._scan_lock.locked():
             return {
                 "run_id": None,
@@ -124,6 +127,13 @@ class MonitoringEngine:
                             if rec is not None
                             else []
                         )
+                    elif target_ids_filter is not None:
+                        allowed = set(target_ids_filter)
+                        target_records = [
+                            (tid, t)
+                            for tid, t in get_active_target_records(db)
+                            if tid in allowed
+                        ]
                     else:
                         target_records = get_active_target_records(db)
 
