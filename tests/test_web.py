@@ -205,3 +205,135 @@ def test_verify_deal_tolerance_price_jump(client_with_test_db):
     assert data["status_label"] == "price_increased"
     assert data["live_price"] == old_p * 1.5
     assert "jumped" in data["message"].lower()
+
+    # Confirm price history recorded both initial and jumped verification snapshots
+    hist_res = client_with_test_db.get(f"/api/deals/{deal_id}/history")
+    assert hist_res.status_code == 200
+    hist_data = hist_res.json()
+    assert len(hist_data["history"]) >= 2
+    assert hist_data["history"][-1]["price"] == old_p * 1.5
+
+
+def test_health_and_status_fields(client_with_test_db):
+    health = client_with_test_db.get("/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    status = client_with_test_db.get("/api/status").json()
+    assert "discovery_sources" in status
+    assert "max_verifications_per_scan" in status
+    assert "scheduler_enabled" in status
+    assert "telegram_configured" in status
+
+
+def test_location_autocomplete_and_city_country_target_creation(client_with_test_db):
+    # 1. Typing partial city name returns matching city suggestion
+    res_city = client_with_test_db.get("/api/locations/suggest?q=barc")
+    assert res_city.status_code == 200
+    suggestions = res_city.json()
+    assert len(suggestions) >= 1
+    assert suggestions[0]["code"] == "BCN"
+    assert suggestions[0]["kind"] == "city"
+    assert "Barcelona" in suggestions[0]["name"]
+
+    # 2. Typing country name returns country suggestion with top 3 cities
+    res_country = client_with_test_db.get("/api/locations/suggest?q=spain")
+    assert res_country.status_code == 200
+    country_sugg = res_country.json()
+    assert country_sugg[0]["code"] == "ES"
+    assert country_sugg[0]["kind"] == "country"
+    assert "MAD" in country_sugg[0]["airports"]
+    assert "BCN" in country_sugg[0]["airports"]
+    assert "AGP" in country_sugg[0]["airports"]
+
+    # 3. Create target using ONLY city name (no destination_code required!)
+    res_create_city = client_with_test_db.post(
+        "/api/targets",
+        json={"query": "Barcelona", "max_price": 75.0, "min_nights": 2, "max_nights": 6},
+    )
+    assert res_create_city.status_code == 200
+    created_city = res_create_city.json()
+    assert created_city["destination_code"] == "BCN"
+    assert created_city["kind"] == "city"
+    assert "Barcelona" in created_city["destination_name"]
+
+    # 4. Create target using ONLY country name -> scans top 3 cities
+    res_create_country = client_with_test_db.post(
+        "/api/targets",
+        json={"query": "Italy", "max_price": 65.0, "min_nights": 2, "max_nights": 5},
+    )
+    assert res_create_country.status_code == 200
+    created_country = res_create_country.json()
+    assert created_country["destination_code"] == "IT"
+    assert created_country["kind"] == "country"
+    assert "Rome" in created_country["cities_summary"]
+    assert "Milan" in created_country["cities_summary"]
+    assert "Venice" in created_country["cities_summary"]
+
+    # 5. Unrecognized text without a valid code returns 400
+    res_bad = client_with_test_db.post(
+        "/api/targets",
+        json={"query": "NonexistentAtlantisXYZ", "max_price": 75.0},
+    )
+    assert res_bad.status_code == 400
+
+
+def test_single_target_scan_pin_watchlist_and_settings(client_with_test_db):
+    # 1. Create a city target and immediately scan just that target
+    created = client_with_test_db.post(
+        "/api/targets",
+        json={"query": "Barcelona", "max_price": 90.0, "min_nights": 2, "max_nights": 5},
+    ).json()
+    target_id = created["id"]
+
+    scan_res = client_with_test_db.post(f"/api/targets/{target_id}/scan")
+    assert scan_res.status_code == 200
+    scan_data = scan_res.json()
+    assert scan_data["status"] == "completed"
+    assert scan_data["destination_code"] == "BCN"
+    assert scan_data["deals_found"] > 0
+
+    # 2. Pin the first deal to the watchlist and filter by pinned_only=true
+    deals = client_with_test_db.get("/api/deals?destination=BCN").json()
+    assert len(deals) > 0
+    deal_id = deals[0]["id"]
+    assert deals[0]["is_pinned"] is False
+
+    pin_res = client_with_test_db.patch(f"/api/deals/{deal_id}/pin")
+    assert pin_res.status_code == 200
+    assert pin_res.json()["is_pinned"] is True
+
+    pinned_list = client_with_test_db.get("/api/deals?pinned_only=true").json()
+    assert len(pinned_list) == 1
+    assert pinned_list[0]["id"] == deal_id
+
+    # 3. Update runtime origin & scan settings without restarting
+    upd = client_with_test_db.patch(
+        "/api/settings",
+        json={"origin": "Vienna", "scan_interval_minutes": 180, "max_verifications_per_scan": 8},
+    )
+    assert upd.status_code == 200
+    cfg = upd.json()
+    assert cfg["origin"] == "VIE"
+    assert cfg["scan_interval_minutes"] == 180
+    assert cfg["max_verifications_per_scan"] == 8
+
+    # Verify /api/status immediately reflects new origin
+    status = client_with_test_db.get("/api/status").json()
+    assert status["origin"] == "VIE"
+    assert status["max_verifications_per_scan"] == 8
+
+    # Verify /api/quota reports limits across all providers
+    quota = client_with_test_db.get("/api/quota").json()
+    assert "google_flights" in quota
+    assert "ryanair_direct" in quota
+    assert "travelpayouts" in quota
+    assert quota["google_flights"]["per_scan_cap"] == 8
+
+    # 4. Deleting a target removes its deals from the dashboard
+    del_res = client_with_test_db.delete(f"/api/targets/{target_id}")
+    assert del_res.status_code == 200
+    remaining_bcn = client_with_test_db.get("/api/deals?destination=BCN").json()
+    assert remaining_bcn == []
+    all_remaining = client_with_test_db.get("/api/deals").json()
+    assert all(d["destination"] != "BCN" for d in all_remaining)

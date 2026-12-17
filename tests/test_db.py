@@ -242,3 +242,64 @@ def test_check_run_lifecycle(memory_db):
     assert finished.new_qualifying_deals == 3
     assert finished.completed_at is not None
 
+
+def test_price_updates_history_and_source_priority(memory_db):
+    from roamradar.db.repository import get_deal_price_history, get_deals, prune_expired_deals
+    from datetime import timedelta
+
+    future_dep = date.today() + timedelta(days=30)
+    future_ret = future_dep + timedelta(days=3)
+
+    # 1. Initial live Ryanair deal at €40.00
+    live_deal = FlightDeal(
+        origin="BUD",
+        destination="BRU",
+        origin_airport="BUD",
+        destination_airport="CRL",
+        departure_date=future_dep,
+        return_date=future_ret,
+        airline="Ryanair",
+        price=40.0,
+        is_verified=True,
+        source="ryanair_direct",
+    )
+    saved = save_deal(memory_db, live_deal)
+    assert saved.price == 40.0
+    assert saved.lowest_price == 40.0
+
+    # 2. Stale Travelpayouts cache at €25.00 must NOT overwrite recent live Ryanair price
+    stale_tp = live_deal.model_copy(
+        update={"price": 25.0, "is_verified": False, "source": "travelpayouts"}
+    )
+    unchanged = save_deal(memory_db, stale_tp)
+    assert unchanged.price == 40.0
+    assert unchanged.is_verified is True
+
+    # 3. Newer live Ryanair scan shows price rose to €48.00 -> must update price and keep lowest_price=40
+    higher_live = live_deal.model_copy(update={"price": 48.0})
+    updated = save_deal(memory_db, higher_live)
+    assert updated.price == 48.0
+    assert updated.previous_price == 40.0
+    assert updated.lowest_price == 40.0
+
+    history = get_deal_price_history(memory_db, saved.id)
+    assert [h.price for h in history] == [40.0, 48.0]
+
+    # 4. Past-date deal is marked expired and excluded from active get_deals()
+    past_deal = FlightDeal(
+        origin="BUD",
+        destination="LON",
+        destination_airport="STN",
+        departure_date=date.today() - timedelta(days=5),
+        return_date=date.today() - timedelta(days=2),
+        airline="Ryanair",
+        price=30.0,
+        is_verified=True,
+        source="ryanair_direct",
+    )
+    save_deal(memory_db, past_deal)
+    pruned = prune_expired_deals(memory_db)
+    assert pruned == 1
+    active = get_deals(memory_db, include_expired=False)
+    assert all(d.departure_date >= date.today() for d in active)
+

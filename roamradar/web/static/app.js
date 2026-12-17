@@ -1,55 +1,249 @@
 /**
- * RoamRadar Frontend Controller
+ * RoamRadar Frontend Controller — Focused, Clutter-Free UI
  */
 
-let allDeals = [];
+let masterDeals = [];
 let allTargets = [];
+let exploreDealsCache = [];
+let exploreLoadedOnce = false;
+
+let selectedDestination = ''; // '' = all, '__PINNED__' = saved watchlist, or target destination_code
+let selectedMonth = '';       // '' = any month, or 'YYYY-MM'
+let appOrigin = document.body?.dataset?.origin || 'BUD';
+
+let locationSuggestionsCache = [];
+let activeSuggestionIndex = -1;
+let locationSuggestTimer = null;
+let selectedLocationMeta = null;
 
 const DESTINATION_META = {
   LON: { name: "London", flag: "🇬🇧" },
+  STN: { name: "London Stansted", flag: "🇬🇧" },
+  LTN: { name: "London Luton", flag: "🇬🇧" },
   FCO: { name: "Rome", flag: "🇮🇹" },
+  CIA: { name: "Rome Ciampino", flag: "🇮🇹" },
   PAR: { name: "Paris", flag: "🇫🇷" },
+  BVA: { name: "Paris Beauvais", flag: "🇫🇷" },
   BRU: { name: "Brussels", flag: "🇧🇪" },
+  CRL: { name: "Brussels Charleroi", flag: "🇧🇪" },
   VCE: { name: "Venice", flag: "🇮🇹" },
+  TSF: { name: "Venice Treviso", flag: "🇮🇹" },
   BCN: { name: "Barcelona", flag: "🇪🇸" },
   MAD: { name: "Madrid", flag: "🇪🇸" },
   AMS: { name: "Amsterdam", flag: "🇳🇱" },
   BER: { name: "Berlin", flag: "🇩🇪" },
-  MXP: { name: "Milan", flag: "🇮🇹" },
+  MIL: { name: "Milan", flag: "🇮🇹" },
+  BGY: { name: "Milan Bergamo", flag: "🇮🇹" },
+  MXP: { name: "Milan Malpensa", flag: "🇮🇹" },
+  NAP: { name: "Naples", flag: "🇮🇹" },
+  BLQ: { name: "Bologna", flag: "🇮🇹" },
+  PSA: { name: "Pisa", flag: "🇮🇹" },
+  AGP: { name: "Malaga", flag: "🇪🇸" },
+  ALC: { name: "Alicante", flag: "🇪🇸" },
+  PMI: { name: "Palma de Mallorca", flag: "🇪🇸" },
+  DUB: { name: "Dublin", flag: "🇮🇪" },
+  LIS: { name: "Lisbon", flag: "🇵🇹" },
+  ATH: { name: "Athens", flag: "🇬🇷" },
+  PRG: { name: "Prague", flag: "🇨🇿" },
+  WAW: { name: "Warsaw", flag: "🇵🇱" },
+  STO: { name: "Stockholm", flag: "🇸🇪" },
+  ARN: { name: "Stockholm Arlanda", flag: "🇸🇪" },
 };
 
-// Initialize dashboard on load
+function escapeHtml(val) {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parseIsoDateUtc(isoStr) {
+  if (!isoStr || isoStr.length < 10) return null;
+  const [y, m, d] = isoStr.slice(0, 10).split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+}
+
+function formatShortDate(isoStr) {
+  const dt = parseIsoDateUtc(isoStr);
+  if (!dt) return isoStr || '';
+  return dt.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+function formatMonthLabel(ym) {
+  if (!ym || ym.length < 7) return ym;
+  const dt = parseIsoDateUtc(`${ym}-01`);
+  if (!dt) return ym;
+  return dt.toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+
+function isWeekendTrip(depStr, retStr, nights) {
+  const dep = parseIsoDateUtc(depStr);
+  const ret = parseIsoDateUtc(retStr);
+  if (!dep || !ret) return false;
+  const depDay = dep.getUTCDay();
+  const retDay = ret.getUTCDay();
+  const dur = Number(nights ?? Math.round((ret - dep) / 86400000));
+  return (depDay === 4 || depDay === 5 || depDay === 6) && (retDay === 0 || retDay === 1) && dur >= 2 && dur <= 4;
+}
+
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return '';
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  if (diffSec < 60) return 'just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function getDestinationDisplayName(destCode) {
+  const target = allTargets.find(t => t.destination_code === destCode);
+  if (target?.kind === 'country') return target.destination_name;
+  return DESTINATION_META[destCode]?.name || target?.destination_name || destCode;
+}
+
+function getDestinationFlag(destCode) {
+  const target = allTargets.find(t => t.destination_code === destCode);
+  return target?.flag || DESTINATION_META[destCode]?.flag || '✈️';
+}
+
+function dealMatchesSelectedDestination(deal, destCode) {
+  if (!destCode) return true;
+  if (destCode === '__PINNED__') return Boolean(deal.is_pinned);
+  if (deal.destination === destCode || deal.destination_airport === destCode) return true;
+  const target = allTargets.find(t => t.destination_code === destCode);
+  if (target && Array.isArray(target.airports)) {
+    return target.airports.includes(deal.destination_airport);
+  }
+  return false;
+}
+
+// -------------------------------------------------------------
+// Initialization & Global Handlers
+// -------------------------------------------------------------
 document.addEventListener('DOMContentLoaded', () => {
   initDashboard();
 });
 
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    const suggestions = document.getElementById('locationSuggestions');
+    if (suggestions && !suggestions.classList.contains('hidden')) {
+      hideLocationSuggestions();
+      return;
+    }
+    closeTargetModal();
+    closeHistoryModal();
+    closeSettingsModal();
+  }
+});
+
+function onModalBackdropClick(event, modalId) {
+  if (event.target && event.target.id === modalId) {
+    if (modalId === 'targetModal') closeTargetModal();
+    if (modalId === 'historyModal') closeHistoryModal();
+    if (modalId === 'settingsModal') closeSettingsModal();
+  }
+}
+
 async function initDashboard() {
   await Promise.all([
     loadProviderStatus(),
+    loadQuota(),
     loadTargets(),
     loadDeals(),
     loadRuns(),
   ]);
 }
 
+async function loadQuota(refresh = false) {
+  const indicator = document.getElementById('quotaIndicator');
+  try {
+    const res = await fetch(`/api/quota${refresh ? '?refresh=true' : ''}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const gf = data.google_flights;
+
+    if (indicator && gf && gf.mode === 'live' && gf.monthly_limit) {
+      const rem = gf.remaining ?? 0;
+      const lim = gf.monthly_limit;
+      const pct = lim > 0 ? rem / lim : 1;
+      const colorCls = rem === 0
+        ? 'text-rose-400'
+        : pct <= 0.2
+        ? 'text-amber-400'
+        : 'text-slate-400';
+
+      indicator.className = `inline-flex items-center space-x-1.5 hover:text-white transition cursor-pointer ${colorCls}`;
+      indicator.title = `Google Flights live checks (${gf.plan_name || 'SerpApi'}): ${rem}/${lim} left this month · Max ${gf.per_scan_cap}/scan. Ryanair Live & Aviasales are unlimited.`;
+      indicator.innerHTML = `<i class="fa-brands fa-google text-[10px] opacity-80"></i><span>${rem}/${lim} checks left</span>`;
+    } else if (indicator) {
+      indicator.classList.add('hidden');
+    }
+    return data;
+  } catch (err) {
+    console.warn('Quota load failed:', err);
+    return null;
+  }
+}
+
+function syncOriginText(origin) {
+  appOrigin = origin;
+  const originPill = document.getElementById('originPill');
+  if (originPill) {
+    originPill.innerHTML = `<span>Origin: ${escapeHtml(origin)}</span><i class="fa-solid fa-chevron-down text-[9px] opacity-60"></i>`;
+  }
+  document.querySelectorAll('.js-origin-text').forEach(el => {
+    el.textContent = origin;
+  });
+}
+
+function setScanningState(isScanning, message = 'Scanning live flights...') {
+  const banner = document.getElementById('scanningBanner');
+  const bannerText = document.getElementById('scanningBannerText');
+  const scanBtn = document.getElementById('scanBtn');
+  const spinner = document.getElementById('scanSpinner');
+  const icon = document.getElementById('scanIcon');
+  const text = document.getElementById('scanBtnText');
+
+  if (banner && bannerText) {
+    bannerText.textContent = message;
+    banner.classList.toggle('hidden', !isScanning);
+  }
+  if (scanBtn) scanBtn.disabled = isScanning;
+  if (spinner) spinner.classList.toggle('hidden', !isScanning);
+  if (icon) icon.classList.toggle('hidden', isScanning);
+  if (text) text.textContent = isScanning ? 'Scanning...' : 'Scan';
+}
+
 async function loadProviderStatus() {
-  const pill = document.getElementById('providerStatusPill');
-  if (!pill) return;
   try {
     const res = await fetch('/api/status');
-    if (!res.ok) throw new Error('Status request failed');
+    if (!res.ok) return;
     const data = await res.json();
-    if (data.discovery_mode === 'live') {
-      pill.className = 'px-2.5 py-0.5 text-xs font-semibold rounded-full bg-emerald-950/70 text-emerald-400 border border-emerald-800/80 flex items-center space-x-1.5';
-      pill.title = 'Connected to Travelpayouts live data API';
-      pill.innerHTML = '<span class="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span><span>Live Flight Data</span>';
-    } else {
-      pill.className = 'px-2.5 py-0.5 text-xs font-semibold rounded-full bg-amber-950/70 text-amber-400 border border-amber-800/80 flex items-center space-x-1.5 cursor-help';
-      pill.title = 'No API keys configured in .env. Showing simulated test flights.';
-      pill.innerHTML = '<i class="fa-solid fa-triangle-exclamation text-amber-400 text-[10px]"></i><span>Demo / Mock Data</span>';
+
+    if (data.origin) syncOriginText(data.origin);
+
+    const demoBadge = document.getElementById('demoModeBadge');
+    if (demoBadge) {
+      demoBadge.classList.toggle('hidden', data.discovery_mode === 'live');
+    }
+
+    if (data.is_scanning) {
+      setScanningState(true, 'A flight scan is running in the background...');
     }
   } catch (err) {
-    console.warn('Could not load provider status:', err);
+    console.warn('Status load failed:', err);
   }
 }
 
@@ -57,27 +251,30 @@ async function loadProviderStatus() {
 // Tab Switching
 // -------------------------------------------------------------
 function switchTab(tabName) {
-  const tabs = ['deals', 'targets', 'runs'];
+  const tabs = ['deals', 'explore', 'targets', 'runs'];
   tabs.forEach(tab => {
-    const btn = document.getElementById(`tab${tab.charAt(0).toUpperCase() + tab.slice(1)}`);
-    const panel = document.getElementById(`panel${tab.charAt(0).toUpperCase() + tab.slice(1)}`);
+    const cap = tab.charAt(0).toUpperCase() + tab.slice(1);
+    const btn = document.getElementById(`tab${cap}`);
+    const panel = document.getElementById(`panel${cap}`);
+    if (!btn || !panel) return;
 
     if (tab === tabName) {
-      btn.className = 'pb-3 border-b-2 border-cyan-400 text-cyan-400 flex items-center space-x-2 font-semibold';
+      btn.className = 'py-2.5 border-b-2 border-cyan-400 text-cyan-400 flex items-center space-x-1.5 font-semibold shrink-0';
       panel.classList.remove('hidden');
     } else {
-      btn.className = 'pb-3 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2';
+      btn.className = 'py-2.5 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-1.5 shrink-0';
       panel.classList.add('hidden');
     }
   });
 
-  if (tabName === 'deals') loadDeals();
+  if (tabName === 'deals') renderDeals();
+  if (tabName === 'explore' && !exploreLoadedOnce) loadExploreDeals();
   if (tabName === 'targets') loadTargets();
   if (tabName === 'runs') loadRuns();
 }
 
 // -------------------------------------------------------------
-// Toast Notification
+// Toast
 // -------------------------------------------------------------
 let toastTimer = null;
 function showToast(message, isError = false) {
@@ -87,100 +284,165 @@ function showToast(message, isError = false) {
 
   clearTimeout(toastTimer);
   msgEl.textContent = message;
-
-  if (isError) {
-    iconEl.className = 'fa-solid fa-triangle-exclamation text-rose-400';
-  } else {
-    iconEl.className = 'fa-solid fa-circle-check text-cyan-400';
-  }
+  iconEl.className = isError
+    ? 'fa-solid fa-triangle-exclamation text-rose-400 shrink-0'
+    : 'fa-solid fa-circle-check text-cyan-400 shrink-0';
 
   toast.classList.remove('translate-y-20', 'opacity-0', 'pointer-events-none');
-
   toastTimer = setTimeout(() => {
     toast.classList.add('translate-y-20', 'opacity-0', 'pointer-events-none');
   }, 4000);
 }
 
 // -------------------------------------------------------------
-// Deals Management, Grouping & Rendering
+// Deals Filtering & Rendering
 // -------------------------------------------------------------
 function setDestinationFilter(dest) {
-  const select = document.getElementById('filterDestination');
-  if (select) select.value = dest;
-  loadDeals();
+  selectedDestination = dest;
+  renderDeals();
 }
 
-function onDestinationSelectChange() {
-  loadDeals();
+function setMonthFilter(month) {
+  selectedMonth = month;
+  renderDeals();
+}
+
+function focusPriceDrops() {
+  selectedDestination = '';
+  selectedMonth = '';
+  const sortEl = document.getElementById('sortOption');
+  if (sortEl) sortEl.value = 'drop_desc';
+  renderDeals();
+}
+
+function getBaseFilteredDeals() {
+  const verifiedOnly = Boolean(document.getElementById('filterVerifiedOnly')?.checked);
+  const weekendOnly = Boolean(document.getElementById('filterWeekendOnly')?.checked);
+
+  return masterDeals.filter(d => {
+    if (verifiedOnly && !d.is_verified) return false;
+    if (weekendOnly && !isWeekendTrip(d.departure_date, d.return_date, d.duration_nights)) return false;
+    return true;
+  });
 }
 
 async function loadDeals() {
-  const destSelect = document.getElementById('filterDestination');
-  const destFilter = destSelect ? destSelect.value : '';
-
-  let url = `/api/deals?limit=500`;
-  if (destFilter) url += `&destination=${encodeURIComponent(destFilter)}`;
-
   try {
-    const res = await fetch(url);
+    const res = await fetch('/api/deals?limit=500');
     if (!res.ok) throw new Error('Failed to fetch deals');
-    allDeals = await res.json();
+    masterDeals = await res.json();
+    updatePriceDropsBanner();
     renderDeals();
-    updateDealsMetrics();
   } catch (err) {
-    console.error('Error fetching deals:', err);
+    console.error(err);
     showToast('Failed to load deals', true);
   }
 }
 
-function renderQuickFilterPills() {
+function updatePriceDropsBanner() {
+  const banner = document.getElementById('priceDropsBanner');
+  const textEl = document.getElementById('priceDropsText');
+  if (!banner || !textEl) return;
+
+  const drops = masterDeals.filter(
+    d => d.price_change !== null && d.price_change !== undefined && d.price_change <= -1.0
+  );
+  if (drops.length === 0) {
+    banner.classList.add('hidden');
+    return;
+  }
+
+  const biggest = drops.reduce((best, d) => (d.price_change < best.price_change ? d : best), drops[0]);
+  const destLabel = biggest.destination_airport_name || biggest.destination_airport || biggest.destination;
+  textEl.innerHTML = `<i class="fa-solid fa-arrow-trend-down text-emerald-400"></i><span>${drops.length} price ${drops.length === 1 ? 'drop' : 'drops'} — ${escapeHtml(destLabel)} down €${Math.abs(biggest.price_change).toFixed(2)} (now €${Number(biggest.price).toFixed(2)})</span>`;
+  banner.classList.remove('hidden');
+}
+
+function renderQuickFilterPills(baseDeals) {
   const pillsContainer = document.getElementById('quickFilterPills');
   if (!pillsContainer) return;
 
-  const currentFilter = document.getElementById('filterDestination').value;
-
-  // Count deals per destination
-  const counts = {};
-  for (const deal of allDeals) {
-    counts[deal.destination] = (counts[deal.destination] || 0) + 1;
-  }
-
-  // Collect destination codes from targets and deals
-  const destSet = new Set(Object.keys(counts));
+  const pinnedCount = masterDeals.filter(d => d.is_pinned).length;
+  const destSet = new Set();
   allTargets.forEach(t => destSet.add(t.destination_code));
-  const destinations = Array.from(destSet).sort();
+  baseDeals.forEach(d => destSet.add(d.destination));
 
-  const allActive = !currentFilter
-    ? 'bg-cyan-500 text-white font-bold shadow-sm shadow-cyan-500/20'
-    : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700';
+  const destinations = Array.from(destSet).sort((a, b) =>
+    getDestinationDisplayName(a).localeCompare(getDestinationDisplayName(b))
+  );
+
+  const activeCls = 'bg-cyan-500 text-slate-950 font-bold';
+  const idleCls = 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700';
 
   let html = `
-    <button onclick="setDestinationFilter('')" class="px-3 py-1.5 rounded-lg text-xs transition flex items-center space-x-1.5 shrink-0 ${allActive}">
-      <span>All Flights</span>
-      <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-800/80 text-cyan-200">${allDeals.length}</span>
+    <button onclick="setDestinationFilter('')" class="px-3 py-1.5 rounded-lg transition flex items-center space-x-1.5 shrink-0 ${!selectedDestination ? activeCls : idleCls}">
+      <span>All</span>
+      <span class="opacity-70 text-[11px]">${baseDeals.length}</span>
     </button>
   `;
 
+  if (pinnedCount > 0 || selectedDestination === '__PINNED__') {
+    html += `
+      <button onclick="setDestinationFilter('__PINNED__')" class="px-3 py-1.5 rounded-lg transition flex items-center space-x-1.5 shrink-0 ${selectedDestination === '__PINNED__' ? 'bg-amber-400 text-slate-950 font-bold' : idleCls}">
+        <i class="fa-solid fa-star text-[10px] ${selectedDestination === '__PINNED__' ? 'text-slate-950' : 'text-amber-400'}"></i>
+        <span>Saved</span>
+        <span class="opacity-70 text-[11px]">${pinnedCount}</span>
+      </button>
+    `;
+  }
+
   for (const dest of destinations) {
-    const meta = DESTINATION_META[dest];
-    const target = allTargets.find(t => t.destination_code === dest);
-    const name = meta?.name || target?.destination_name || dest;
-    const flag = meta?.flag || '✈️';
-    const count = counts[dest] || 0;
-    const isSelected = currentFilter === dest;
-    const pillClass = isSelected
-      ? 'bg-cyan-500 text-white font-bold shadow-sm shadow-cyan-500/20'
-      : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700';
+    const count = baseDeals.filter(d => dealMatchesSelectedDestination(d, dest)).length;
+    const name = getDestinationDisplayName(dest);
+    const flag = getDestinationFlag(dest);
+    const isSelected = selectedDestination === dest;
 
     html += `
-      <button onclick="setDestinationFilter('${dest}')" class="px-3 py-1.5 rounded-lg text-xs transition flex items-center space-x-1.5 shrink-0 whitespace-nowrap ${pillClass}">
-        <span>${flag} ${name}</span>
-        <span class="px-1.5 py-0.2 rounded-full text-[10px] bg-slate-800/80 text-cyan-200">${count}</span>
+      <button onclick="setDestinationFilter('${escapeHtml(dest)}')" class="px-3 py-1.5 rounded-lg transition flex items-center space-x-1.5 shrink-0 whitespace-nowrap ${isSelected ? activeCls : idleCls}">
+        <span>${flag} ${escapeHtml(name)}</span>
+        <span class="opacity-70 text-[11px]">${count}</span>
       </button>
     `;
   }
 
   pillsContainer.innerHTML = html;
+}
+
+function updateMonthDropdown(destFilteredDeals) {
+  const select = document.getElementById('filterMonth');
+  if (!select) return;
+
+  const monthCounts = {};
+  for (const d of destFilteredDeals) {
+    const ym = (d.departure_date || '').slice(0, 7);
+    if (ym) monthCounts[ym] = (monthCounts[ym] || 0) + 1;
+  }
+  const months = Object.keys(monthCounts).sort();
+
+  if (selectedMonth && !monthCounts[selectedMonth]) {
+    selectedMonth = '';
+  }
+
+  let html = '<option value="">Any month</option>';
+  for (const ym of months) {
+    html += `<option value="${escapeHtml(ym)}" ${selectedMonth === ym ? 'selected' : ''}>${escapeHtml(formatMonthLabel(ym))} (${monthCounts[ym]})</option>`;
+  }
+  select.innerHTML = html;
+  select.value = selectedMonth;
+}
+
+async function togglePinDeal(dealId) {
+  try {
+    const res = await fetch(`/api/deals/${dealId}/pin`, { method: 'PATCH' });
+    if (!res.ok) throw new Error('Could not update saved trip');
+    const updated = await res.json();
+    const idx = masterDeals.findIndex(d => d.id === dealId);
+    if (idx !== -1) masterDeals[idx] = updated;
+    renderDeals();
+    showToast(updated.is_pinned ? 'Saved to ★ Watchlist' : 'Removed from Saved');
+  } catch (err) {
+    showToast(err.message || 'Failed to update saved trip', true);
+  }
 }
 
 async function verifySingleDeal(dealId) {
@@ -194,239 +456,278 @@ async function verifySingleDeal(dealId) {
     const res = await fetch(`/api/deals/${dealId}/verify`, { method: 'POST' });
     if (!res.ok) {
       const err = await res.json();
-      throw new Error(err.detail || 'Verification request failed');
+      throw new Error(err.detail || 'Verification failed');
     }
 
     const result = await res.json();
     if (result.deal) {
-      const idx = allDeals.findIndex(d => d.id === dealId);
+      const idx = masterDeals.findIndex(d => d.id === dealId);
       if (idx !== -1) {
         const updatedDeal = { ...result.deal };
         if (result.status_label) updatedDeal.status_label = result.status_label;
         if (result.old_price) updatedDeal.old_price = result.old_price;
-        allDeals[idx] = updatedDeal;
+        masterDeals[idx] = updatedDeal;
       }
+      updatePriceDropsBanner();
       renderDeals();
-      updateDealsMetrics();
-
-      if (result.verified) {
-        showToast(result.message || 'Deal verified live on Google Flights!');
-      } else if (result.status_label === 'price_increased') {
-        showToast(result.message, true);
-      } else {
-        showToast(result.message || 'Could not verify deal live', true);
-      }
+      loadQuota(true);
+      showToast(result.message || 'Checked live price', !result.verified);
     } else {
       showToast(result.message || 'Could not verify deal live', true);
       if (btn) {
         btn.disabled = false;
-        btn.textContent = 'Check Live';
+        btn.textContent = 'Check live';
       }
     }
   } catch (err) {
-    console.error(err);
     showToast(err.message || 'Verification error', true);
     if (btn) {
       btn.disabled = false;
-      btn.textContent = 'Check Live';
+      btn.textContent = 'Check live';
     }
   }
 }
 
-function renderDealCard(deal) {
-  const isVerified = deal.is_verified;
-  const isPriceIncreased = deal.status_label === 'price_increased' || (deal.old_price && deal.price > deal.old_price * 1.15);
+function isAirportAlreadyTracked(airportCode) {
+  return allTargets.some(
+    t => t.destination_code === airportCode || (Array.isArray(t.airports) && t.airports.includes(airportCode))
+  );
+}
 
-  let badgeHtml = '';
+function renderDealCard(deal, options = {}) {
+  const isExplore = Boolean(options.isExplore);
+  const isPriceIncreased = deal.status === 'price_increased' || deal.status_label === 'price_increased';
+  const origAp = deal.origin_airport || deal.origin;
+  const destAp = deal.destination_airport || deal.destination;
+  const airportSub = deal.destination_airport_name && deal.destination_airport_name !== destAp
+    ? deal.destination_airport_name
+    : '';
+  const weekend = isWeekendTrip(deal.departure_date, deal.return_date, deal.duration_nights);
+
+  // Price block: bold price + optional drop/jump delta
   let priceHtml = '';
-
   if (isPriceIncreased) {
-    const oldPriceFormatted = deal.old_price ? deal.old_price.toFixed(2) : deal.price.toFixed(2);
+    const oldP = deal.old_price || deal.previous_price || deal.price;
     priceHtml = `
-      <div class="flex items-baseline justify-end">
-        <span class="line-through text-slate-500 text-xs mr-1.5 font-medium">€${oldPriceFormatted}</span>
-        <span class="text-rose-400 font-black text-xl">€${deal.price.toFixed(2)}</span>
+      <div class="flex items-baseline justify-end gap-1.5">
+        <span class="line-through text-slate-500 text-xs">€${Number(oldP).toFixed(0)}</span>
+        <span class="text-rose-400 font-bold text-lg">€${Number(deal.price).toFixed(2)}</span>
       </div>
-    `;
-    badgeHtml = `
-      <div class="flex flex-col items-end space-y-0.5">
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-950/80 text-rose-300 border border-rose-800/80 shadow-sm">
-          <i class="fa-solid fa-arrow-trend-up mr-1 text-rose-400"></i> Price Jumped
-        </span>
-        <span class="text-[10px] text-slate-500 italic">Expired Deal</span>
-      </div>
-    `;
-  } else if (isVerified) {
-    priceHtml = `<span class="text-xl font-black text-emerald-400">€${deal.price.toFixed(2)}</span>`;
-    badgeHtml = `
-      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60 shadow-sm">
-        <i class="fa-solid fa-circle-check mr-1 text-emerald-400"></i> Verified Live
-      </span>
     `;
   } else {
-    priceHtml = `<span class="text-xl font-black text-slate-200">€${deal.price.toFixed(2)}</span>`;
-    badgeHtml = `
-      <div class="inline-flex items-center space-x-1.5">
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-300 border border-slate-700/80">
-          <i class="fa-solid fa-bolt mr-1 text-cyan-400"></i> Deal Found
-        </span>
-        <button onclick="verifySingleDeal(${deal.id})" id="verifyBtn-${deal.id}" class="text-[11px] font-medium text-cyan-400 hover:text-cyan-300 underline transition cursor-pointer" title="Verify exact fares on Google Flights">
-          Check Live
-        </button>
+    const priceColor = deal.is_verified ? 'text-emerald-400' : 'text-white';
+    let delta = '';
+    if (deal.price_change !== null && deal.price_change !== undefined && Math.abs(deal.price_change) >= 1.0) {
+      delta = deal.price_change < 0
+        ? `<span class="text-[10px] font-semibold text-emerald-400">↓€${Math.abs(deal.price_change).toFixed(0)}</span>`
+        : `<span class="text-[10px] font-semibold text-rose-400">↑€${deal.price_change.toFixed(0)}</span>`;
+    }
+    priceHtml = `
+      <div class="flex items-baseline justify-end gap-1.5">
+        ${delta}
+        <span class="text-lg font-extrabold ${priceColor}">€${Number(deal.price).toFixed(2)}</span>
       </div>
     `;
   }
 
-  const googleFlightsBtn = `
-    <a href="${deal.google_flights_url || '#'}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-2 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 font-semibold text-xs border border-blue-500/30 transition flex items-center justify-center space-x-1.5" title="Search exact dates on Google Flights">
-      <i class="fa-brands fa-google text-[11px]"></i>
-      <span>Google Flights</span>
-      <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
-    </a>
-  `;
+  // Minimal trust indicator (only show exceptions / actions)
+  let trustHtml = '';
+  if (isPriceIncreased) {
+    trustHtml = `<span class="text-[11px] text-rose-400">Price jumped</span>`;
+  } else if (deal.is_verified) {
+    trustHtml = `<span class="text-[11px] text-emerald-400/90 inline-flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Live</span>`;
+  } else {
+    trustHtml = deal.id
+      ? `<span class="text-[11px] text-amber-300/90">Est.</span> · <button onclick="verifySingleDeal(${deal.id})" id="verifyBtn-${deal.id}" class="text-[11px] text-cyan-400 hover:text-cyan-300 underline cursor-pointer">Check live</button>`
+      : `<span class="text-[11px] text-amber-300/90">Estimate</span>`;
+  }
 
-  const aviasalesBtn = deal.booking_url
-    ? `<a href="${deal.booking_url}" target="_blank" rel="noopener noreferrer" class="text-center py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs border border-slate-700 transition flex items-center justify-center space-x-1" title="View on Aviasales">
-         <span>Aviasales</span>
-         <i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-70"></i>
-       </a>`
+  // Only show historical low if current price is meaningfully higher
+  const showBestLow = deal.lowest_price !== null && deal.lowest_price !== undefined && (deal.price - deal.lowest_price) >= 2.0;
+  const stopsNote = !deal.is_direct ? ` · <span class="text-amber-300">${Math.max(deal.transfers || 0, deal.return_transfers || 0)} stop</span>` : '';
+  const timeNote = deal.outbound_departure_time ? ` · ${escapeHtml(deal.outbound_departure_time)}` : '';
+  const lowNote = showBestLow ? ` · Low €${Number(deal.lowest_price).toFixed(0)}` : '';
+
+  const depFormatted = formatShortDate(deal.departure_date);
+  const retFormatted = formatShortDate(deal.return_date);
+  const weekendTag = weekend
+    ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-purple-950/70 text-purple-300 border border-purple-800/50">Weekend</span>`
     : '';
 
+  // Headline: Airport pair (or Flag + City for Explore)
+  const headlineHtml = isExplore
+    ? `
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span>${deal.destination_flag || '✈️'}</span>
+        <span class="text-sm font-bold text-white truncate">${escapeHtml(deal.destination_city_name || airportSub || destAp)}</span>
+      </div>
+      <p class="text-[11px] text-slate-400 mt-0.5">${escapeHtml(origAp)} → ${escapeHtml(destAp)}</p>
+    `
+    : `
+      <div class="flex items-center gap-1.5">
+        <span class="text-sm font-bold text-white">${escapeHtml(origAp)}</span>
+        <span class="text-cyan-500 text-xs">→</span>
+        <span class="text-sm font-bold text-cyan-300">${escapeHtml(destAp)}</span>
+      </div>
+      ${airportSub ? `<p class="text-[11px] text-slate-400 truncate mt-0.5">${escapeHtml(airportSub)}</p>` : ''}
+    `;
+
+  // Single primary action + minimal icon buttons
+  const isRyanair = deal.source === 'ryanair_direct' && deal.booking_url;
+  const primaryBtn = isRyanair
+    ? `<a href="${escapeHtml(deal.booking_url)}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-1.5 px-3 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 font-semibold text-xs border border-emerald-500/30 transition">Book on Ryanair</a>`
+    : `<a href="${escapeHtml(deal.google_flights_url || '#')}" target="_blank" rel="noopener noreferrer" class="flex-1 text-center py-1.5 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600/35 text-blue-300 font-semibold text-xs border border-blue-500/30 transition">Google Flights</a>`;
+
+  const secondaryLink = isRyanair
+    ? `<a href="${escapeHtml(deal.google_flights_url || '#')}" target="_blank" rel="noopener noreferrer" class="py-1.5 px-2.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white text-xs transition" title="Open on Google Flights"><i class="fa-brands fa-google text-[11px]"></i></a>`
+    : '';
+
+  const pinBtn = !isExplore && deal.id
+    ? `<button onclick="togglePinDeal(${deal.id})" class="py-1.5 px-2.5 rounded-lg ${deal.is_pinned ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-amber-300'} text-xs transition" title="${deal.is_pinned ? 'Unsave trip' : 'Save trip'}"><i class="${deal.is_pinned ? 'fa-solid' : 'fa-regular'} fa-star"></i></button>`
+    : '';
+
+  const historyBtn = !isExplore && deal.id
+    ? `<button onclick="openPriceHistory(${deal.id})" class="py-1.5 px-2.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-cyan-300 text-xs transition" title="Price history"><i class="fa-solid fa-chart-line"></i></button>`
+    : '';
+
+  const alreadyTracked = isExplore && isAirportAlreadyTracked(destAp);
+  const trackBtn = isExplore
+    ? alreadyTracked
+      ? `<span class="py-1.5 px-2.5 rounded-lg bg-emerald-950/60 text-emerald-400 text-xs" title="Tracked"><i class="fa-solid fa-check"></i></span>`
+      : `<button onclick="quickTrackExploreDestination('${escapeHtml(destAp)}', '${escapeHtml(deal.destination_city_name || airportSub || destAp)}', ${Math.ceil(deal.price + 10)})" class="py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-cyan-900 text-cyan-300 text-xs transition" title="Track this city"><i class="fa-solid fa-plus"></i></button>`
+    : '';
+
+  const borderCls = isPriceIncreased
+    ? 'border-rose-950/60 opacity-75'
+    : deal.is_pinned
+    ? 'border-amber-500/40'
+    : 'border-slate-800/90 hover:border-slate-700';
+
   return `
-    <div class="bg-slate-900 border ${isPriceIncreased ? 'border-rose-950/60 opacity-80' : 'border-slate-800 hover:border-slate-700/80'} rounded-2xl p-4 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col justify-between space-y-3.5">
-      <div class="flex items-start justify-between">
-        <div>
-          <div class="flex items-center space-x-2">
-            <span class="text-base font-extrabold text-white">${deal.origin}</span>
-            <i class="fa-solid fa-arrow-right text-xs text-cyan-400"></i>
-            <span class="text-base font-extrabold text-cyan-300">${deal.destination}</span>
-          </div>
-          <p class="text-xs text-slate-400 mt-0.5">${deal.airline} ${deal.flight_number ? `(${deal.flight_number})` : ''}</p>
-        </div>
-        <div class="text-right">
+    <div class="bg-slate-900/75 border ${borderCls} rounded-xl p-3.5 transition flex flex-col justify-between space-y-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">${headlineHtml}</div>
+        <div class="text-right shrink-0">
           ${priceHtml}
-          <div class="mt-1">${badgeHtml}</div>
+          <div class="mt-0.5">${trustHtml}</div>
         </div>
       </div>
 
-      <div class="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5 text-xs grid grid-cols-2 gap-2 text-slate-300">
-        <div>
-          <span class="text-[10px] uppercase tracking-wider text-slate-500 block">Travel Dates</span>
-          <span class="font-medium text-slate-200">${deal.departure_date}</span>
-          <span class="text-slate-500 text-[10px] block">➔ ${deal.return_date}</span>
+      <div class="space-y-1 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-slate-200 font-medium">${escapeHtml(depFormatted)} → ${escapeHtml(retFormatted)}</span>
+          <div class="flex items-center gap-1.5 shrink-0">
+            ${weekendTag}
+            <span class="text-slate-400 font-medium">${deal.duration_nights}n</span>
+          </div>
         </div>
-        <div class="text-right">
-          <span class="text-[10px] uppercase tracking-wider text-slate-500 block">Duration</span>
-          <span class="font-bold text-slate-200">${deal.duration_nights} nights stay</span>
-          <span class="text-[10px] text-slate-500 block">Round-trip</span>
-        </div>
+        <p class="text-[11px] text-slate-500 truncate">
+          ${escapeHtml(deal.airline)}${timeNote}${stopsNote}${lowNote}
+        </p>
       </div>
 
-      <div class="flex items-center space-x-2 pt-0.5">
-        ${googleFlightsBtn}
-        ${aviasalesBtn}
+      <div class="flex items-center gap-1.5 pt-0.5">
+        ${primaryBtn}
+        ${secondaryLink}
+        ${pinBtn}
+        ${historyBtn}
+        ${trackBtn}
       </div>
     </div>
   `;
 }
 
+function sortDealsList(deals, sortOption) {
+  return [...deals].sort((a, b) => {
+    if (sortOption === 'best_live') {
+      if (Boolean(a.is_verified) !== Boolean(b.is_verified)) return a.is_verified ? -1 : 1;
+      return a.price - b.price;
+    }
+    if (sortOption === 'price_asc') return a.price - b.price;
+    if (sortOption === 'date_asc') return a.departure_date.localeCompare(b.departure_date);
+    if (sortOption === 'duration_asc') return a.duration_nights - b.duration_nights;
+    if (sortOption === 'drop_desc') return (a.price_change ?? 9999) - (b.price_change ?? 9999);
+    return 0;
+  });
+}
+
 function renderDeals() {
   const container = document.getElementById('dealsContainer');
-  const sortOption = document.getElementById('sortOption').value;
-  const currentFilter = document.getElementById('filterDestination').value;
+  const sortOption = document.getElementById('sortOption')?.value || 'best_live';
 
-  renderQuickFilterPills();
+  const baseDeals = getBaseFilteredDeals();
+  renderQuickFilterPills(baseDeals);
 
-  if (!allDeals || allDeals.length === 0) {
+  const destFiltered = selectedDestination === '__PINNED__'
+    ? masterDeals.filter(d => d.is_pinned)
+    : baseDeals.filter(d => dealMatchesSelectedDestination(d, selectedDestination));
+
+  updateMonthDropdown(destFiltered);
+
+  const visibleDeals = selectedMonth
+    ? destFiltered.filter(d => (d.departure_date || '').startsWith(selectedMonth))
+    : destFiltered;
+
+  const badge = document.getElementById('tabDealsBadge');
+  if (badge) badge.textContent = visibleDeals.length;
+
+  if (visibleDeals.length === 0) {
+    const hasFilters = Boolean(
+      selectedDestination ||
+      selectedMonth ||
+      document.getElementById('filterWeekendOnly')?.checked ||
+      document.getElementById('filterVerifiedOnly')?.checked
+    );
     container.innerHTML = `
-      <div class="py-16 text-center text-slate-500 bg-slate-900/30 rounded-2xl border border-slate-800">
-        <i class="fa-solid fa-plane-slash text-3xl text-slate-600 mb-2"></i>
-        <p class="text-sm font-medium text-slate-400">No qualifying deals discovered yet</p>
-        <p class="text-xs text-slate-600 mt-1">Click "Scan Now" to sweep available flights across targets.</p>
+      <div class="py-14 text-center text-slate-500 bg-slate-900/30 rounded-xl border border-slate-800/80">
+        <p class="text-sm text-slate-400">No deals match your current filters.</p>
+        ${hasFilters ? `<button onclick="resetDealFilters()" class="mt-2.5 px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-medium transition">Reset filters</button>` : ''}
       </div>
     `;
-    document.getElementById('tabDealsBadge').textContent = '0';
     return;
   }
 
-  // Filter deals based on destination
-  const filteredDeals = currentFilter
-    ? allDeals.filter(d => d.destination === currentFilter)
-    : allDeals;
-
-  document.getElementById('tabDealsBadge').textContent = filteredDeals.length;
-
-  if (filteredDeals.length === 0) {
-    container.innerHTML = `
-      <div class="py-12 text-center text-slate-500 bg-slate-900/30 rounded-2xl border border-slate-800">
-        <p class="text-sm font-medium text-slate-400">No deals found matching the current filter (${currentFilter})</p>
-        <button onclick="setDestinationFilter('')" class="mt-2 text-xs text-cyan-400 underline hover:text-cyan-300">View all destinations</button>
-      </div>
-    `;
-    return;
-  }
-
-  // Group deals by destination code
   const groups = {};
-  for (const deal of filteredDeals) {
-    if (!groups[deal.destination]) groups[deal.destination] = [];
-    groups[deal.destination].push(deal);
+  for (const deal of visibleDeals) {
+    const groupKey = selectedDestination && selectedDestination !== '__PINNED__'
+      ? selectedDestination
+      : deal.destination;
+    if (!groups[groupKey]) groups[groupKey] = [];
+    groups[groupKey].push(deal);
   }
 
-  // Sort destination groups alphabetically
-  const destKeys = Object.keys(groups).sort();
+  const destKeys = Object.keys(groups).sort((a, b) =>
+    getDestinationDisplayName(a).localeCompare(getDestinationDisplayName(b))
+  );
 
   let html = '';
-
   for (const destCode of destKeys) {
-    const deals = groups[destCode];
-
-    // Sort deals in this group according to selected sort option
-    deals.sort((a, b) => {
-      if (sortOption === 'price_asc') return a.price - b.price;
-      if (sortOption === 'date_asc') return a.departure_date.localeCompare(b.departure_date);
-      if (sortOption === 'duration_asc') return a.duration_nights - b.duration_nights;
-      return 0;
-    });
-
-    const meta = DESTINATION_META[destCode];
+    const deals = sortDealsList(groups[destCode], sortOption);
     const target = allTargets.find(t => t.destination_code === destCode);
-    const destName = meta?.name || target?.destination_name || destCode;
-    const flag = meta?.flag || '✈️';
-    const cheapestPrice = Math.min(...deals.map(d => d.price));
-
-    const ceilingBadge = target
-      ? `<span class="px-2.5 py-0.5 rounded-full text-xs bg-slate-800 text-slate-400 border border-slate-700">Threshold: ≤ €${target.max_price.toFixed(2)}</span>`
+    const destName = getDestinationDisplayName(destCode);
+    const flag = getDestinationFlag(destCode);
+    const verifiedDeals = deals.filter(d => d.is_verified);
+    const bestPool = verifiedDeals.length > 0 ? verifiedDeals : deals;
+    const cheapestPrice = Math.min(...bestPool.map(d => d.price));
+    const countryHint = target?.kind === 'country' && target?.cities_summary
+      ? `<span class="text-xs text-slate-500 font-normal">· ${escapeHtml(target.cities_summary)}</span>`
       : '';
 
     html += `
-      <div class="space-y-3.5">
-        <!-- Destination Section Header -->
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
-          <div class="flex items-center space-x-2.5">
-            <span class="text-xl">${flag}</span>
-            <div>
-              <div class="flex items-center space-x-2">
-                <h3 class="text-base font-bold text-white">${destName}</h3>
-                <span class="font-mono text-xs text-cyan-400 font-semibold">(${destCode})</span>
-              </div>
-              <p class="text-[11px] text-slate-500">Round trips from BUD</p>
-            </div>
+      <div class="space-y-3">
+        <div class="flex items-baseline justify-between gap-2 border-b border-slate-800/70 pb-2">
+          <div class="flex items-baseline gap-2 flex-wrap">
+            <span class="text-base">${flag}</span>
+            <h2 class="text-sm font-bold text-white">${escapeHtml(destName)}</h2>
+            ${countryHint}
+            <span class="text-xs font-semibold text-emerald-400">from €${cheapestPrice.toFixed(2)}</span>
           </div>
-
-          <div class="flex items-center space-x-2 flex-wrap gap-y-1">
-            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-cyan-950 text-cyan-300 border border-cyan-800/60">
-              ${deals.length} ${deals.length === 1 ? 'Deal' : 'Deals'}
-            </span>
-            <span class="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-950 text-emerald-400 border border-emerald-800/60">
-              Cheapest: €${cheapestPrice.toFixed(2)}
-            </span>
-            ${ceilingBadge}
-          </div>
+          <span class="text-[11px] text-slate-500 shrink-0">
+            ${deals.length} ${deals.length === 1 ? 'deal' : 'deals'}${target ? ` · limit €${Number(target.max_price).toFixed(0)}` : ''}
+          </span>
         </div>
 
-        <!-- Cards Grid for this Destination -->
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
           ${deals.map(d => renderDealCard(d)).join('')}
         </div>
       </div>
@@ -436,14 +737,195 @@ function renderDeals() {
   container.innerHTML = html;
 }
 
-function updateDealsMetrics() {
-  document.getElementById('metricDeals').textContent = allDeals.length;
-  if (allDeals.length > 0) {
-    const minPrice = Math.min(...allDeals.map(d => d.price));
-    document.getElementById('metricCheapest').textContent = `€${minPrice.toFixed(2)}`;
-  } else {
-    document.getElementById('metricCheapest').textContent = '—';
+function resetDealFilters() {
+  selectedDestination = '';
+  selectedMonth = '';
+  const wk = document.getElementById('filterWeekendOnly');
+  const vf = document.getElementById('filterVerifiedOnly');
+  if (wk) wk.checked = false;
+  if (vf) vf.checked = false;
+  renderDeals();
+}
+
+// -------------------------------------------------------------
+// Explore Anywhere
+// -------------------------------------------------------------
+async function loadExploreDeals() {
+  exploreLoadedOnce = true;
+  const container = document.getElementById('exploreContainer');
+  const btn = document.getElementById('exploreBtn');
+  const maxPrice = document.getElementById('exploreMaxPrice')?.value || 60;
+  const minNights = document.getElementById('exploreMinNights')?.value || 2;
+  const maxNights = document.getElementById('exploreMaxNights')?.value || 7;
+  const months = document.getElementById('exploreMonths')?.value || 3;
+
+  if (btn) btn.disabled = true;
+  container.innerHTML = `
+    <div class="col-span-full py-12 text-center text-slate-400 text-xs">
+      <i class="fa-solid fa-circle-notch fa-spin text-lg text-emerald-400 mb-2"></i>
+      <p>Searching live Ryanair fares from ${escapeHtml(appOrigin)}...</p>
+    </div>
+  `;
+
+  try {
+    const params = new URLSearchParams({
+      max_price: maxPrice,
+      min_nights: minNights,
+      max_nights: maxNights,
+      months: months,
+    });
+    const res = await fetch(`/api/explore?${params.toString()}`);
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Explore failed');
+    }
+    const data = await res.json();
+    exploreDealsCache = data.deals || [];
+    renderExploreDeals();
+  } catch (err) {
+    showToast(err.message || 'Explore failed', true);
+    container.innerHTML = `<div class="col-span-full py-10 text-center text-rose-400 text-xs">${escapeHtml(err.message)}</div>`;
+  } finally {
+    if (btn) btn.disabled = false;
   }
+}
+
+function renderExploreDeals() {
+  const container = document.getElementById('exploreContainer');
+  if (!container) return;
+  const weekendOnly = Boolean(document.getElementById('exploreWeekendOnly')?.checked);
+  const maxPrice = document.getElementById('exploreMaxPrice')?.value || 60;
+
+  const filtered = weekendOnly
+    ? exploreDealsCache.filter(d => isWeekendTrip(d.departure_date, d.return_date, d.duration_nights))
+    : exploreDealsCache;
+
+  if (filtered.length === 0) {
+    container.innerHTML = `
+      <div class="col-span-full py-12 text-center text-slate-500 bg-slate-900/30 rounded-xl border border-slate-800/80 text-xs">
+        No live round-trips found${weekendOnly ? ' on weekends' : ''} under €${escapeHtml(maxPrice)}.
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = filtered.map(d => renderDealCard(d, { isExplore: true })).join('');
+}
+
+async function quickTrackExploreDestination(code, name, maxPrice) {
+  try {
+    const res = await fetch('/api/targets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: name || code,
+        max_price: maxPrice,
+        min_nights: 2,
+        max_nights: 7,
+        window_months: 6,
+        direct_only: true,
+        enabled: true,
+      }),
+    });
+    if (!res.ok) throw new Error('Could not save target');
+    const saved = await res.json();
+    await loadTargets();
+    renderExploreDeals();
+    showToast(`Tracking ${saved.destination_name} (≤ €${maxPrice}) — scanning...`);
+    await runSingleTargetScan(saved.id, saved.destination_name, false);
+  } catch (err) {
+    showToast(err.message || 'Failed to add target', true);
+  }
+}
+
+// -------------------------------------------------------------
+// Price History Modal
+// -------------------------------------------------------------
+async function openPriceHistory(dealId) {
+  const modal = document.getElementById('historyModal');
+  const title = document.getElementById('historyTitle');
+  const subtitle = document.getElementById('historySubtitle');
+  const chartBox = document.getElementById('historyChartContainer');
+  const tbody = document.getElementById('historyTableBody');
+
+  modal.classList.remove('hidden');
+  chartBox.innerHTML = '<p class="text-xs text-slate-400 text-center py-6"><i class="fa-solid fa-spinner fa-spin mr-1"></i> Loading...</p>';
+  tbody.innerHTML = '';
+
+  try {
+    const res = await fetch(`/api/deals/${dealId}/history`);
+    if (!res.ok) throw new Error('Failed to load price history');
+    const data = await res.json();
+    const deal = data.deal;
+    const history = data.history || [];
+
+    title.textContent = `${deal.origin_airport || deal.origin} → ${deal.destination_airport || deal.destination} · ${deal.airline}`;
+    subtitle.textContent = `${formatShortDate(deal.departure_date)} → ${formatShortDate(deal.return_date)} (${deal.duration_nights}n) · €${Number(deal.price).toFixed(2)}`;
+
+    chartBox.innerHTML = renderPriceSparkline(history);
+
+    if (history.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="3" class="px-3 py-4 text-center text-slate-500">No snapshots yet.</td></tr>';
+    } else {
+      tbody.innerHTML = [...history].reverse().map(s => `
+        <tr>
+          <td class="px-3 py-2 text-slate-300">${escapeHtml(new Date(s.recorded_at).toLocaleString())}</td>
+          <td class="px-3 py-2 text-slate-400">${escapeHtml(s.source)}</td>
+          <td class="px-3 py-2 text-right font-semibold text-white">€${Number(s.price).toFixed(2)}</td>
+        </tr>
+      `).join('');
+    }
+  } catch (err) {
+    chartBox.innerHTML = `<p class="text-xs text-rose-400 text-center py-4">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function renderPriceSparkline(history) {
+  if (!history || history.length === 0) {
+    return '<p class="text-xs text-slate-500 text-center py-4">Not enough data points yet.</p>';
+  }
+
+  const prices = history.map(h => Number(h.price));
+  const minP = Math.min(...prices);
+  const maxP = Math.max(...prices);
+  const w = 380;
+  const h = 95;
+  const padX = 18;
+  const padY = 16;
+  const span = maxP - minP || 1;
+
+  const points = history.map((pt, idx) => {
+    const x = history.length === 1 ? w / 2 : padX + (idx / (history.length - 1)) * (w - padX * 2);
+    const y = h - padY - ((Number(pt.price) - minP) / span) * (h - padY * 2);
+    return { x, y, price: Number(pt.price), verified: pt.is_verified };
+  });
+
+  const polyline = points.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const dots = points.map(p =>
+    `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4" fill="${p.verified ? '#34d399' : '#fbbf24'}" stroke="#0f172a" stroke-width="1.5"><title>€${p.price.toFixed(2)}</title></circle>`
+  ).join('');
+
+  const hint = history.length === 1
+    ? `<p class="text-[11px] text-slate-500 text-center mt-1.5">Tracking started — future scans will plot price changes here automatically.</p>`
+    : '';
+
+  return `
+    <div class="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+      <span>Low <strong class="text-emerald-400">€${minP.toFixed(2)}</strong></span>
+      <span>High <strong class="text-slate-200">€${maxP.toFixed(2)}</strong></span>
+    </div>
+    <svg viewBox="0 0 ${w} ${h}" class="w-full h-24 overflow-visible">
+      <line x1="${padX}" y1="${h - padY}" x2="${w - padX}" y2="${h - padY}" stroke="#1e293b" stroke-dasharray="3 3" />
+      <line x1="${padX}" y1="${padY}" x2="${w - padX}" y2="${padY}" stroke="#1e293b" stroke-dasharray="3 3" />
+      ${points.length > 1 ? `<polyline fill="none" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round" points="${polyline}" />` : ''}
+      ${dots}
+    </svg>
+    ${hint}
+  `;
+}
+
+function closeHistoryModal() {
+  document.getElementById('historyModal')?.classList.add('hidden');
 }
 
 // -------------------------------------------------------------
@@ -455,9 +937,9 @@ async function loadTargets() {
     if (!res.ok) throw new Error('Failed to fetch targets');
     allTargets = await res.json();
     renderTargets();
-    updateFilterDropdown();
+    renderDeals();
   } catch (err) {
-    console.error('Error fetching targets:', err);
+    console.error(err);
     showToast('Failed to load targets', true);
   }
 }
@@ -465,158 +947,341 @@ async function loadTargets() {
 function renderTargets() {
   const container = document.getElementById('targetsContainer');
   const activeCount = allTargets.filter(t => t.enabled).length;
-  document.getElementById('metricTargets').textContent = activeCount;
+  const badge = document.getElementById('tabTargetsBadge');
+  if (badge) badge.textContent = activeCount;
 
   if (!allTargets || allTargets.length === 0) {
     container.innerHTML = `
-      <div class="col-span-full py-12 text-center text-slate-500">
-        <p>No search targets defined yet. Click "Add Destination" to create one.</p>
+      <div class="col-span-full py-12 text-center text-slate-500 text-xs">
+        No destinations tracked yet. Click "Add Destination" to pick a city or country.
       </div>
     `;
     return;
   }
 
-  container.innerHTML = allTargets.map(t => {
-    const statusBg = t.enabled ? 'border-cyan-500/30' : 'border-slate-800 opacity-60';
+  const sorted = [...allTargets].sort((a, b) => a.destination_name.localeCompare(b.destination_name));
+
+  container.innerHTML = sorted.map(t => {
+    const isCountry = t.kind === 'country';
+    const sub = isCountry ? `Top 3 cities: ${t.cities_summary}` : `${t.destination_code}`;
     return `
-      <div class="bg-slate-900 border ${statusBg} rounded-2xl p-4 shadow-sm flex flex-col justify-between space-y-3">
-        <div class="flex items-start justify-between">
-          <div>
-            <div class="flex items-center space-x-2">
-              <span class="text-lg font-black text-white">${t.destination_code}</span>
-              <span class="text-xs px-2 py-0.5 rounded-full ${t.enabled ? 'bg-cyan-950 text-cyan-400 border border-cyan-800/60' : 'bg-slate-800 text-slate-500'} font-medium">
-                ${t.enabled ? 'Active' : 'Disabled'}
-              </span>
+      <div class="bg-slate-900/75 border ${t.enabled ? 'border-slate-800' : 'border-slate-900 opacity-55'} rounded-xl p-4 flex flex-col justify-between space-y-3">
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span>${t.flag || '✈️'}</span>
+              <span class="text-sm font-bold text-white truncate">${escapeHtml(t.destination_name)}</span>
             </div>
-            <p class="text-xs text-slate-400 mt-0.5 truncate">${t.destination_name}</p>
+            <p class="text-[11px] text-slate-500 mt-0.5 truncate">${escapeHtml(sub)}</p>
           </div>
-          
-          <button onclick="toggleTarget(${t.id})" class="text-xs ${t.enabled ? 'text-cyan-400 hover:text-cyan-300' : 'text-slate-500 hover:text-slate-400'} transition p-1" title="Toggle active status">
-            <i class="fa-solid ${t.enabled ? 'fa-toggle-on text-xl' : 'fa-toggle-off text-xl'}"></i>
+          <button onclick="toggleTarget(${t.id})" class="${t.enabled ? 'text-cyan-400' : 'text-slate-600'} hover:text-cyan-300 transition shrink-0" title="${t.enabled ? 'Pause tracking' : 'Resume tracking'}">
+            <i class="fa-solid ${t.enabled ? 'fa-toggle-on' : 'fa-toggle-off'} text-lg"></i>
           </button>
         </div>
 
-        <div class="bg-slate-950/60 border border-slate-800/80 rounded-xl p-2.5 space-y-1.5 text-xs text-slate-300">
-          <div class="flex justify-between">
-            <span class="text-slate-500">Price Ceiling:</span>
-            <span class="font-bold text-emerald-400">≤ €${t.max_price.toFixed(2)}</span>
-          </div>
-          <div class="flex justify-between">
-            <span class="text-slate-500">Stay Duration:</span>
-            <span>${t.min_nights}–${t.max_nights} nights</span>
-          </div>
-          <div class="flex justify-between">
-            <span class="text-slate-500">Scan Horizon:</span>
-            <span>Next ${t.window_months} months</span>
-          </div>
-        </div>
+        <p class="text-xs text-slate-300">
+          <span class="font-semibold text-emerald-400">≤ €${Number(t.max_price).toFixed(0)}</span>
+          <span class="text-slate-600 mx-1">·</span>
+          ${t.min_nights}–${t.max_nights} nights
+          <span class="text-slate-600 mx-1">·</span>
+          ${t.window_months}m${t.direct_only ? '' : ' · any stops'}
+        </p>
 
-        <div class="flex items-center justify-end space-x-2 pt-1 border-t border-slate-800">
-          <button onclick='openTargetModal(${JSON.stringify(t)})' class="text-xs text-slate-400 hover:text-cyan-400 px-2 py-1 rounded transition">
-            <i class="fa-solid fa-pen-to-square mr-1"></i> Edit
+        <div class="flex items-center justify-between pt-2 border-t border-slate-800/80 text-xs">
+          <button onclick="runSingleTargetScan(${t.id}, '${escapeHtml(t.destination_name)}', true)" class="text-cyan-400 hover:text-cyan-300 transition">
+            Scan now
           </button>
-          <button onclick="deleteTarget(${t.id})" class="text-xs text-rose-400/80 hover:text-rose-400 px-2 py-1 rounded transition">
-            <i class="fa-solid fa-trash mr-1"></i> Delete
-          </button>
+          <div class="flex items-center space-x-3">
+            <button onclick="openTargetModalById(${t.id})" class="text-slate-400 hover:text-white transition">Edit</button>
+            <button onclick="deleteTarget(${t.id})" class="text-rose-400/80 hover:text-rose-400 transition">Remove</button>
+          </div>
         </div>
       </div>
     `;
   }).join('');
 }
 
-function updateFilterDropdown() {
-  const select = document.getElementById('filterDestination');
-  if (!select) return;
-  const currentVal = select.value;
-  select.innerHTML = '<option value="">All Destinations</option>';
-  allTargets.forEach(t => {
-    const opt = document.createElement('option');
-    opt.value = t.destination_code;
-    opt.textContent = `${t.destination_code} - ${t.destination_name}`;
-    select.appendChild(opt);
-  });
-  select.value = currentVal;
+async function runSingleTargetScan(targetId, label, switchToDealsAfter = false) {
+  setScanningState(true, `Scanning live flights for ${label}...`);
+  try {
+    const res = await fetch(`/api/targets/${targetId}/scan`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Target scan failed');
+    }
+    const result = await res.json();
+    await Promise.all([loadDeals(), loadRuns(), loadProviderStatus()]);
+    if (switchToDealsAfter && result.destination_code) {
+      selectedDestination = result.destination_code;
+      selectedMonth = '';
+      switchTab('deals');
+    }
+    showToast(`Found ${result.deals_found || 0} deals for ${label}`);
+  } catch (err) {
+    showToast(err.message || `Scan failed for ${label}`, true);
+  } finally {
+    setScanningState(false);
+  }
 }
 
 async function toggleTarget(id) {
   try {
     const res = await fetch(`/api/targets/${id}/toggle`, { method: 'PATCH' });
     if (!res.ok) throw new Error('Failed to toggle target');
-    showToast('Target status updated');
     loadTargets();
   } catch (err) {
-    console.error(err);
-    showToast('Failed to toggle target', true);
+    showToast('Failed to update target', true);
   }
 }
 
 async function deleteTarget(id) {
-  if (!confirm('Are you sure you want to remove this destination target?')) return;
+  if (!confirm('Remove this destination target?')) return;
   try {
     const res = await fetch(`/api/targets/${id}`, { method: 'DELETE' });
-    if (!res.ok) throw new Error('Failed to delete target');
-    showToast('Destination target removed');
-    loadTargets();
+    if (!res.ok) throw new Error('Failed to remove target');
+    if (selectedDestination) selectedDestination = '';
+    await Promise.all([loadTargets(), loadDeals()]);
+    showToast('Destination removed');
   } catch (err) {
-    console.error(err);
-    showToast('Failed to delete target', true);
+    showToast('Failed to remove target', true);
   }
 }
 
 // -------------------------------------------------------------
-// Target Modal Form
+// Target Modal & Autocomplete
 // -------------------------------------------------------------
+document.addEventListener('click', (event) => {
+  const wrapper = document.getElementById('locationAutocompleteWrapper');
+  if (wrapper && !wrapper.contains(event.target)) hideLocationSuggestions();
+});
+
+function hideLocationSuggestions() {
+  document.getElementById('locationSuggestions')?.classList.add('hidden');
+  activeSuggestionIndex = -1;
+}
+
+function onLocationSearchFocus() {
+  const input = document.getElementById('targetSearchInput');
+  if (!input || input.readOnly) return;
+  fetchLocationSuggestions(input.value.trim());
+}
+
+function onLocationSearchInput(value) {
+  const codeEl = document.getElementById('targetCode');
+  const nameEl = document.getElementById('targetName');
+  if (selectedLocationMeta && value.trim() !== selectedLocationMeta.name) {
+    selectedLocationMeta = null;
+    if (codeEl) codeEl.value = '';
+    if (nameEl) nameEl.value = '';
+    renderSelectedLocationSummary(null);
+  }
+  clearTimeout(locationSuggestTimer);
+  locationSuggestTimer = setTimeout(() => fetchLocationSuggestions(value.trim()), 120);
+}
+
+async function fetchLocationSuggestions(query) {
+  const box = document.getElementById('locationSuggestions');
+  if (!box) return;
+  try {
+    const res = await fetch(`/api/locations/suggest?q=${encodeURIComponent(query)}&limit=8`);
+    if (!res.ok) return;
+    locationSuggestionsCache = await res.json();
+    activeSuggestionIndex = -1;
+    renderLocationSuggestions();
+  } catch (err) {
+    console.warn('Location suggestions failed:', err);
+  }
+}
+
+function renderLocationSuggestions() {
+  const box = document.getElementById('locationSuggestions');
+  if (!box) return;
+
+  if (!locationSuggestionsCache.length) {
+    box.innerHTML = `<div class="px-3 py-3 text-xs text-slate-400">No matching city or country found.</div>`;
+    box.classList.remove('hidden');
+    return;
+  }
+
+  box.innerHTML = locationSuggestionsCache.map((item, idx) => {
+    const badge = item.kind === 'country'
+      ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-purple-950 text-purple-300 shrink-0">Country · 3 cities</span>`
+      : `<span class="px-1.5 py-0.5 rounded text-[10px] bg-slate-800 text-cyan-300 shrink-0">City</span>`;
+    return `
+      <button type="button" onmousedown="selectLocationSuggestion(${idx})" class="w-full text-left px-3 py-2 flex items-start justify-between gap-2 transition ${idx === activeSuggestionIndex ? 'bg-slate-800' : 'hover:bg-slate-800/70'}">
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <span>${item.flag || '✈️'}</span>
+            <span class="font-semibold text-white text-xs truncate">${escapeHtml(item.name)}</span>
+          </div>
+          <p class="text-[11px] text-slate-400 mt-0.5 truncate">${escapeHtml(item.subtitle || '')}</p>
+        </div>
+        ${badge}
+      </button>
+    `;
+  }).join('');
+
+  box.classList.remove('hidden');
+}
+
+function selectLocationSuggestion(idx) {
+  const item = locationSuggestionsCache[idx];
+  if (!item) return;
+  selectedLocationMeta = item;
+  document.getElementById('targetSearchInput').value = item.name;
+  document.getElementById('targetCode').value = item.code;
+  document.getElementById('targetName').value = item.name;
+  renderSelectedLocationSummary(item);
+  hideLocationSuggestions();
+}
+
+function clearSelectedLocation() {
+  selectedLocationMeta = null;
+  const input = document.getElementById('targetSearchInput');
+  if (input && !input.readOnly) {
+    input.value = '';
+    input.focus();
+  }
+  document.getElementById('targetCode').value = '';
+  document.getElementById('targetName').value = '';
+  renderSelectedLocationSummary(null);
+}
+
+function renderSelectedLocationSummary(item, locked = false) {
+  const box = document.getElementById('selectedLocationSummary');
+  if (!box) return;
+  if (!item) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  const clearBtn = locked
+    ? ''
+    : `<button type="button" onclick="clearSelectedLocation()" class="text-slate-400 hover:text-white px-1"><i class="fa-solid fa-xmark"></i></button>`;
+  box.innerHTML = `
+    <div class="min-w-0">
+      <div class="flex items-center gap-1.5">
+        <span>${item.flag || '✈️'}</span>
+        <span class="font-semibold text-cyan-200 truncate">${escapeHtml(item.name)}</span>
+      </div>
+      <p class="text-[11px] text-slate-400 mt-0.5 truncate">${escapeHtml(item.subtitle || '')}</p>
+    </div>
+    ${clearBtn}
+  `;
+  box.classList.remove('hidden');
+}
+
+function onLocationSearchKeydown(event) {
+  const box = document.getElementById('locationSuggestions');
+  if (!box || box.classList.contains('hidden')) return;
+  const count = locationSuggestionsCache.length;
+  if (!count) return;
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    activeSuggestionIndex = (activeSuggestionIndex + 1) % count;
+    renderLocationSuggestions();
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    activeSuggestionIndex = (activeSuggestionIndex - 1 + count) % count;
+    renderLocationSuggestions();
+  } else if (event.key === 'Enter' && activeSuggestionIndex >= 0) {
+    event.preventDefault();
+    selectLocationSuggestion(activeSuggestionIndex);
+  }
+}
+
+function openTargetModalById(targetId) {
+  openTargetModal(allTargets.find(t => t.id === targetId) || null);
+}
+
 function openTargetModal(targetData = null) {
   const modal = document.getElementById('targetModal');
   const title = document.getElementById('modalTitle');
+  const submitBtn = document.getElementById('targetSubmitBtn');
+  const isEditEl = document.getElementById('targetIsEdit');
+  const searchInput = document.getElementById('targetSearchInput');
   const code = document.getElementById('targetCode');
   const name = document.getElementById('targetName');
   const price = document.getElementById('targetMaxPrice');
   const minN = document.getElementById('targetMinNights');
   const maxN = document.getElementById('targetMaxNights');
   const winM = document.getElementById('targetWindowMonths');
+  const directOnly = document.getElementById('targetDirectOnly');
   const enabled = document.getElementById('targetEnabled');
 
+  hideLocationSuggestions();
+
   if (targetData) {
-    title.textContent = 'Edit Destination Target';
+    title.textContent = 'Edit Destination';
+    submitBtn.textContent = 'Save';
+    isEditEl.value = 'true';
     code.value = targetData.destination_code;
-    code.readOnly = true; // Destination code is immutable key for upsert
     name.value = targetData.destination_name;
+    searchInput.value = targetData.destination_name;
+    searchInput.readOnly = true;
+    selectedLocationMeta = {
+      code: targetData.destination_code,
+      name: targetData.destination_name,
+      kind: targetData.kind || 'city',
+      flag: targetData.flag || '✈️',
+      subtitle: targetData.subtitle || targetData.destination_code,
+    };
+    renderSelectedLocationSummary(selectedLocationMeta, true);
     price.value = targetData.max_price;
     minN.value = targetData.min_nights;
     maxN.value = targetData.max_nights;
-    winM.value = targetData.window_months;
+    winM.value = String(targetData.window_months);
+    directOnly.checked = targetData.direct_only !== false;
     enabled.checked = targetData.enabled;
   } else {
-    title.textContent = 'Add Target Destination';
+    title.textContent = 'Add Destination';
+    submitBtn.textContent = 'Save & Scan';
+    isEditEl.value = 'false';
     code.value = '';
-    code.readOnly = false;
     name.value = '';
+    searchInput.value = '';
+    searchInput.readOnly = false;
+    selectedLocationMeta = null;
+    renderSelectedLocationSummary(null);
     price.value = 75;
     minN.value = 2;
     maxN.value = 7;
-    winM.value = 6;
+    winM.value = '6';
+    directOnly.checked = true;
     enabled.checked = true;
   }
 
   modal.classList.remove('hidden');
+  if (!targetData) setTimeout(() => searchInput.focus(), 50);
 }
 
 function closeTargetModal() {
-  document.getElementById('targetModal').classList.add('hidden');
+  hideLocationSuggestions();
+  document.getElementById('targetModal')?.classList.add('hidden');
 }
 
 async function handleTargetFormSubmit(event) {
   event.preventDefault();
+  const isEdit = document.getElementById('targetIsEdit')?.value === 'true';
+  const searchVal = document.getElementById('targetSearchInput').value.trim();
+  const codeVal = document.getElementById('targetCode').value.trim().toUpperCase();
+  const nameVal = document.getElementById('targetName').value.trim();
+
   const payload = {
-    destination_code: document.getElementById('targetCode').value.trim().toUpperCase(),
-    destination_name: document.getElementById('targetName').value.trim(),
     max_price: parseFloat(document.getElementById('targetMaxPrice').value),
     min_nights: parseInt(document.getElementById('targetMinNights').value, 10),
     max_nights: parseInt(document.getElementById('targetMaxNights').value, 10),
     window_months: parseInt(document.getElementById('targetWindowMonths').value, 10),
-    enabled: document.getElementById('targetEnabled').checked,
+    direct_only: Boolean(document.getElementById('targetDirectOnly')?.checked ?? true),
+    enabled: Boolean(document.getElementById('targetEnabled')?.checked ?? true),
   };
+
+  if (codeVal) {
+    payload.destination_code = codeVal;
+    payload.destination_name = nameVal || searchVal;
+  } else {
+    payload.query = searchVal;
+  }
 
   try {
     const res = await fetch('/api/targets', {
@@ -624,93 +1289,185 @@ async function handleTargetFormSubmit(event) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-
     if (!res.ok) {
       const errData = await res.json();
       throw new Error(errData.detail || 'Failed to save destination');
     }
 
+    const saved = await res.json();
     closeTargetModal();
-    showToast('Destination saved successfully');
-    loadTargets();
+    await loadTargets();
+
+    if (!isEdit && saved.enabled) {
+      await runSingleTargetScan(saved.id, saved.destination_name, true);
+    } else {
+      showToast(`Updated ${saved.destination_name}`);
+      await loadDeals();
+    }
   } catch (err) {
-    console.error(err);
     showToast(err.message, true);
   }
 }
 
 // -------------------------------------------------------------
-// Scan History
+// Settings Modal
+// -------------------------------------------------------------
+async function openSettingsModal() {
+  document.getElementById('settingsModal')?.classList.remove('hidden');
+  try {
+    const [res, quotaData] = await Promise.all([
+      fetch('/api/settings'),
+      loadQuota(true),
+    ]);
+    if (!res.ok) throw new Error('Could not load settings');
+    const data = await res.json();
+
+    document.getElementById('settingsOrigin').value = data.origin || appOrigin;
+    document.getElementById('settingsInterval').value = String(data.scan_interval_minutes || 360);
+    document.getElementById('settingsVerifCap').value = data.max_verifications_per_scan || 5;
+
+    // Populate API Quota breakdown
+    const planEl = document.getElementById('settingsQuotaPlan');
+    const quotaText = document.getElementById('settingsGoogleQuotaText');
+    const quotaBar = document.getElementById('settingsGoogleQuotaBar');
+    const gf = quotaData?.google_flights;
+    if (gf && gf.mode === 'live' && gf.monthly_limit) {
+      const rem = gf.remaining ?? 0;
+      const lim = gf.monthly_limit;
+      const pct = Math.max(0, Math.min(100, Math.round((rem / lim) * 100)));
+      if (planEl) planEl.textContent = gf.plan_name || 'SerpApi';
+      if (quotaText) quotaText.textContent = `${rem} / ${lim} left this month`;
+      if (quotaBar) {
+        quotaBar.style.width = `${pct}%`;
+        quotaBar.className = `h-full rounded-full transition-all ${rem === 0 ? 'bg-rose-500' : pct <= 20 ? 'bg-amber-400' : 'bg-cyan-500'}`;
+      }
+    } else {
+      if (planEl) planEl.textContent = '';
+      if (quotaText) quotaText.textContent = gf?.configured ? 'Unavailable' : 'Not configured';
+      if (quotaBar) quotaBar.style.width = '0%';
+    }
+
+    const tgStatus = document.getElementById('settingsTelegramStatus');
+    const tgHint = document.getElementById('settingsTelegramHint');
+    const tgBtn = document.getElementById('settingsTestAlertBtn');
+
+    if (data.telegram_configured) {
+      tgStatus.className = 'text-[11px] px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 font-semibold';
+      tgStatus.textContent = 'Connected';
+      tgHint.textContent = 'Automatic alerts enabled for new deals and price drops ≥ €2.';
+      tgBtn.classList.remove('hidden');
+    } else {
+      tgStatus.className = 'text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400';
+      tgStatus.textContent = 'Off';
+      tgHint.textContent = 'Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to .env to enable phone alerts.';
+      tgBtn.classList.add('hidden');
+    }
+  } catch (err) {
+    showToast(err.message || 'Failed to load settings', true);
+  }
+}
+
+function closeSettingsModal() {
+  document.getElementById('settingsModal')?.classList.add('hidden');
+}
+
+async function handleSettingsFormSubmit(event) {
+  event.preventDefault();
+  const payload = {
+    origin: document.getElementById('settingsOrigin').value.trim(),
+    scan_interval_minutes: parseInt(document.getElementById('settingsInterval').value, 10),
+    max_verifications_per_scan: parseInt(document.getElementById('settingsVerifCap').value, 10),
+  };
+
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Could not save settings');
+    }
+    const updated = await res.json();
+    const originChanged = updated.origin !== appOrigin;
+    syncOriginText(updated.origin);
+    closeSettingsModal();
+    await loadProviderStatus();
+    if (originChanged) {
+      exploreLoadedOnce = false;
+      showToast(`Origin changed to ${updated.origin}. Click Scan to refresh deals.`);
+    } else {
+      showToast('Settings saved');
+    }
+  } catch (err) {
+    showToast(err.message || 'Failed to save settings', true);
+  }
+}
+
+// -------------------------------------------------------------
+// Scan History & Alerts
 // -------------------------------------------------------------
 async function loadRuns() {
   try {
     const res = await fetch('/api/runs?limit=20');
-    if (!res.ok) throw new Error('Failed to fetch runs');
+    if (!res.ok) return;
     const runs = await res.json();
     renderRuns(runs);
 
-    if (runs && runs.length > 0) {
-      const latest = runs[0];
-      const dt = new Date(latest.started_at);
-      document.getElementById('metricLastScan').textContent = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' ' + dt.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const lastEl = document.getElementById('lastScanCompact');
+    if (lastEl && runs.length > 0) {
+      lastEl.textContent = `Updated ${formatRelativeTime(runs[0].started_at)}`;
     }
   } catch (err) {
-    console.error('Error fetching runs:', err);
+    console.error(err);
   }
 }
 
 function renderRuns(runs) {
   const tbody = document.getElementById('runsTableBody');
   if (!runs || runs.length === 0) {
-    tbody.innerHTML = `
-      <tr>
-        <td colspan="7" class="px-4 py-8 text-center text-slate-500">
-          No monitoring check runs logged yet.
-        </td>
-      </tr>
-    `;
+    tbody.innerHTML = `<tr><td colspan="5" class="px-4 py-8 text-center text-slate-500">No scans yet.</td></tr>`;
     return;
   }
 
   tbody.innerHTML = runs.map(r => {
-    const dt = new Date(r.started_at);
-    const dateStr = dt.toLocaleString();
-    const statusBadge = r.status === 'completed'
-      ? `<span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-950 text-emerald-400 border border-emerald-800/60">Completed</span>`
+    const badge = r.status === 'completed'
+      ? `<span class="text-emerald-400">Completed</span>`
       : r.status === 'running'
-      ? `<span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-blue-950 text-blue-400 border border-blue-800/60">Running</span>`
-      : `<span class="px-2 py-0.5 rounded-full text-xs font-semibold bg-rose-950 text-rose-400 border border-rose-800/60">Failed</span>`;
-
+      ? `<span class="text-cyan-400">Running</span>`
+      : `<span class="text-rose-400">Failed</span>`;
     return `
-      <tr class="hover:bg-slate-800/30 transition">
-        <td class="px-4 py-3 font-mono text-xs text-slate-400">#${r.id}</td>
-        <td class="px-4 py-3 text-xs text-slate-200">${dateStr}</td>
-        <td class="px-4 py-3 text-center">${statusBadge}</td>
-        <td class="px-4 py-3 text-right font-semibold text-slate-300">${r.routes_scanned}</td>
-        <td class="px-4 py-3 text-right font-semibold text-slate-300">${r.deals_found}</td>
-        <td class="px-4 py-3 text-right font-semibold text-cyan-400">${r.new_qualifying_deals}</td>
-        <td class="px-4 py-3 text-xs text-slate-400 truncate max-w-xs">${r.error_message || '—'}</td>
+      <tr class="hover:bg-slate-800/30">
+        <td class="px-4 py-2.5 text-slate-200">${escapeHtml(new Date(r.started_at).toLocaleString())}</td>
+        <td class="px-4 py-2.5 text-center font-medium">${badge}</td>
+        <td class="px-4 py-2.5 text-right text-slate-300">${r.routes_scanned}</td>
+        <td class="px-4 py-2.5 text-right font-semibold text-white">${r.deals_found}</td>
+        <td class="px-4 py-2.5 text-slate-500 truncate max-w-xs">${escapeHtml(r.error_message || '—')}</td>
       </tr>
     `;
   }).join('');
 }
 
+async function sendTestAlert() {
+  try {
+    const res = await fetch('/api/alerts/test', { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.detail || 'Test alert failed');
+    }
+    showToast('Telegram test alert sent');
+  } catch (err) {
+    showToast(err.message || 'Failed to send test alert', true);
+  }
+}
+
 // -------------------------------------------------------------
-// Manual On-Demand Trigger
+// Manual Full Scan
 // -------------------------------------------------------------
 async function triggerManualScan() {
-  const scanBtn = document.getElementById('scanBtn');
-  const spinner = document.getElementById('scanSpinner');
-  const icon = document.getElementById('scanIcon');
-  const text = document.getElementById('scanBtnText');
-  const verifyCheckbox = document.getElementById('scanVerifyCheckbox');
-
-  scanBtn.disabled = true;
-  spinner.classList.remove('hidden');
-  icon.classList.add('hidden');
-  text.textContent = 'Scanning Flights...';
-
-  const shouldVerify = Boolean(verifyCheckbox && verifyCheckbox.checked);
+  const shouldVerify = Boolean(document.getElementById('scanVerifyCheckbox')?.checked);
+  setScanningState(true, `Scanning active targets from ${appOrigin}...`);
 
   try {
     const res = await fetch(`/api/scan?verify=${shouldVerify}`, { method: 'POST' });
@@ -718,23 +1475,12 @@ async function triggerManualScan() {
       const err = await res.json();
       throw new Error(err.detail || 'Scan failed');
     }
-
     const result = await res.json();
-    const verMsg = shouldVerify ? ' (with live verification)' : '';
-    showToast(`Scan complete${verMsg}: found ${result.deals_found || 0} deals across ${result.routes_scanned || 0} routes!`);
-    await Promise.all([
-      loadDeals(),
-      loadRuns(),
-      loadTargets(),
-      loadProviderStatus(),
-    ]);
+    showToast(`Scan complete — ${result.deals_found || 0} deals found`);
+    await Promise.all([loadDeals(), loadRuns(), loadTargets(), loadProviderStatus(), loadQuota(shouldVerify)]);
   } catch (err) {
-    console.error(err);
-    showToast(err.message || 'Scan execution failed', true);
+    showToast(err.message || 'Scan failed', true);
   } finally {
-    scanBtn.disabled = false;
-    spinner.classList.add('hidden');
-    icon.classList.remove('hidden');
-    text.textContent = 'Scan Now';
+    setScanningState(false);
   }
 }

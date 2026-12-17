@@ -4,20 +4,34 @@ from datetime import date, datetime, timezone
 from typing import Optional
 from pydantic import BaseModel, Field, computed_field, model_validator
 
+from roamradar.core.airports import airport_matches_target, get_google_flights_arrival_id
+
 
 class FlightDeal(BaseModel):
     """Represents a round-trip flight deal discovered or verified."""
 
     origin: str
     destination: str
+    origin_airport: Optional[str] = None
+    destination_airport: Optional[str] = None
     departure_date: date
     return_date: date
+    outbound_departure_time: Optional[str] = None
+    return_departure_time: Optional[str] = None
     airline: str
     flight_number: Optional[str] = None
+    transfers: int = 0
+    return_transfers: int = 0
     price: float
     currency: str = "EUR"
     booking_url: Optional[str] = None
     is_verified: bool = False
+    source: str = "unknown"
+    source_gate: Optional[str] = None
+    price_updated_at: Optional[datetime] = None
+    status: str = "active"
+    previous_price: Optional[float] = None
+    lowest_price: Optional[float] = None
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     @computed_field
@@ -28,18 +42,35 @@ class FlightDeal(BaseModel):
 
     @computed_field
     @property
+    def is_direct(self) -> bool:
+        """True when both outbound and return legs are nonstop."""
+        return self.transfers == 0 and self.return_transfers == 0
+
+    @computed_field
+    @property
     def google_flights_url(self) -> str:
-        """Direct deep-link to Google Flights search for this specific round trip."""
+        """Direct deep-link to Google Flights search for this exact airport pair and dates."""
+        orig = (self.origin_airport or self.origin).upper()
+        dest_id = get_google_flights_arrival_id(self.destination, self.destination_airport)
+        # Google Flights query text handles single airport codes cleanest (e.g., CRL, BVA, STN)
+        dest_query = dest_id.split(",")[0] if "," in dest_id else dest_id
         return (
-            f"https://www.google.com/travel/flights?q=Flights%20to%20{self.destination}"
-            f"%20from%20{self.origin}%20on%20{self.departure_date.isoformat()}"
+            f"https://www.google.com/travel/flights?q=Flights%20to%20{dest_query}"
+            f"%20from%20{orig}%20on%20{self.departure_date.isoformat()}"
             f"%20through%20{self.return_date.isoformat()}"
         )
 
     @model_validator(mode="after")
-    def validate_dates(self) -> "FlightDeal":
+    def validate_and_normalize(self) -> "FlightDeal":
         if self.return_date < self.departure_date:
             raise ValueError("return_date cannot be earlier than departure_date")
+        self.origin = self.origin.strip().upper()
+        self.destination = self.destination.strip().upper()
+        self.origin_airport = (self.origin_airport or self.origin).strip().upper()
+        self.destination_airport = (self.destination_airport or self.destination).strip().upper()
+        self.currency = self.currency.strip().upper()
+        if self.lowest_price is None:
+            self.lowest_price = self.price
         return self
 
 
@@ -52,6 +83,7 @@ class SearchTarget(BaseModel):
     min_nights: int = 2
     max_nights: int = 7
     window_months: int = 6
+    direct_only: bool = True
     enabled: bool = True
 
     @model_validator(mode="after")
@@ -62,17 +94,21 @@ class SearchTarget(BaseModel):
             raise ValueError("max_nights must be greater than or equal to min_nights")
         if self.max_price < 0:
             raise ValueError("max_price must be non-negative")
+        self.destination_code = self.destination_code.strip().upper()
         return self
 
     def matches(self, deal: FlightDeal) -> bool:
         """Evaluate whether a discovered deal meets this target's criteria."""
         if not self.enabled:
             return False
-        if deal.destination.upper() != self.destination_code.upper():
+        if not airport_matches_target(
+            deal.destination, deal.destination_airport, self.destination_code
+        ):
             return False
         if not (self.min_nights <= deal.duration_nights <= self.max_nights):
+            return False
+        if self.direct_only and not deal.is_direct:
             return False
         if deal.price > self.max_price:
             return False
         return True
-

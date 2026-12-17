@@ -6,11 +6,14 @@ from roamradar.db.database import (
     engine,
     get_db,
     init_db,
+    migrate_sqlite_schema,
 )
 from roamradar.db.schema import (
     AlertHistoryORM,
+    AppSettingORM,
     Base,
     CheckRunORM,
+    DealPriceHistoryORM,
     DiscoveredDealORM,
     SearchTargetORM,
 )
@@ -21,10 +24,12 @@ __all__ = [
     "SessionLocal",
     "get_db",
     "init_db",
+    "migrate_sqlite_schema",
     "DEFAULT_SEARCH_TARGETS",
     "SearchTargetORM",
     "DiscoveredDealORM",
+    "DealPriceHistoryORM",
     "AlertHistoryORM",
     "CheckRunORM",
+    "AppSettingORM",
 ]
-

@@ -1,8 +1,8 @@
 """FastAPI router providing REST API endpoints and dashboard HTML views."""
 
-from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
@@ -10,17 +10,32 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from roamradar.config import settings
+from roamradar.core.airports import (
+    get_airport_label,
+    get_google_flights_arrival_id,
+    get_target_metadata,
+    resolve_location_input,
+    search_locations,
+)
 from roamradar.core.models import FlightDeal
 from roamradar.db.database import SessionLocal
 from roamradar.db.repository import (
     delete_target,
     get_all_targets,
+    get_app_setting,
+    get_check_run,
+    get_deal_price_history,
     get_deals,
     get_recent_runs,
+    get_target_by_id,
+    record_price_snapshot,
+    set_app_setting,
+    toggle_deal_pinned,
     toggle_target_enabled,
     upsert_target,
 )
 from roamradar.db.schema import DiscoveredDealORM
+from roamradar.providers.ryanair import RyanairDirectProvider
 from roamradar.providers.serpapi import SerpApiGoogleFlightsProvider
 
 router = APIRouter()
@@ -39,72 +54,132 @@ def get_db_session():
 
 
 class TargetPayload(BaseModel):
-    destination_code: str = Field(..., min_length=2, max_length=10)
-    destination_name: str = Field(..., min_length=1, max_length=100)
+    destination_code: Optional[str] = Field(None, min_length=2, max_length=10)
+    destination_name: Optional[str] = Field(None, min_length=1, max_length=100)
+    query: Optional[str] = Field(None, max_length=100)
     max_price: float = Field(..., gt=0)
     min_nights: int = Field(2, ge=0)
     max_nights: int = Field(7, ge=0)
     window_months: int = Field(6, ge=1, le=12)
+    direct_only: bool = True
     enabled: bool = True
 
 
+class SettingsUpdatePayload(BaseModel):
+    origin: Optional[str] = Field(None, min_length=2, max_length=80)
+    scan_interval_minutes: Optional[int] = Field(None, ge=15, le=1440)
+    max_verifications_per_scan: Optional[int] = Field(None, ge=1, le=50)
+
+
 def target_to_dict(t) -> Dict[str, Any]:
+    meta = get_target_metadata(t.destination_code)
     return {
         "id": t.id,
         "destination_code": t.destination_code,
         "destination_name": t.destination_name,
+        "kind": meta.get("kind", "city"),
+        "flag": meta.get("flag", "✈️"),
+        "cities_summary": meta.get("cities_summary", t.destination_name),
+        "subtitle": meta.get("subtitle", ""),
+        "airports": meta.get("airports", [t.destination_code]),
         "max_price": t.max_price,
         "min_nights": t.min_nights,
         "max_nights": t.max_nights,
         "window_months": t.window_months,
+        "direct_only": bool(getattr(t, "direct_only", True)),
         "enabled": t.enabled,
         "created_at": t.created_at.isoformat() if t.created_at else None,
         "updated_at": t.updated_at.isoformat() if t.updated_at else None,
     }
 
 
+def _iso_dt(val) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        if val.tzinfo is None:
+            return val.replace(tzinfo=timezone.utc).isoformat()
+        return val.isoformat()
+    return str(val)
+
+
 def deal_to_dict(d) -> Dict[str, Any]:
-    google_url = getattr(d, "google_flights_url", None)
-    if not google_url:
-        dep_str = (
-            d.departure_date.isoformat()
-            if hasattr(d.departure_date, "isoformat")
-            else str(d.departure_date)
-        )
-        ret_str = (
-            d.return_date.isoformat()
-            if hasattr(d.return_date, "isoformat")
-            else str(d.return_date)
-        )
-        google_url = (
-            f"https://www.google.com/travel/flights?q=Flights%20to%20{d.destination}"
-            f"%20from%20{d.origin}%20on%20{dep_str}%20through%20{ret_str}"
-        )
+    orig_ap = (getattr(d, "origin_airport", None) or d.origin).upper()
+    dest_ap = (getattr(d, "destination_airport", None) or d.destination).upper()
+
+    dep_str = (
+        d.departure_date.isoformat()
+        if hasattr(d.departure_date, "isoformat")
+        else str(d.departure_date)
+    )
+    ret_str = (
+        d.return_date.isoformat()
+        if hasattr(d.return_date, "isoformat")
+        else str(d.return_date)
+    )
+
+    google_dest = get_google_flights_arrival_id(d.destination, dest_ap)
+    google_query_dest = google_dest.split(",")[0] if "," in google_dest else google_dest
+    google_url = (
+        f"https://www.google.com/travel/flights?q=Flights%20to%20{google_query_dest}"
+        f"%20from%20{orig_ap}%20on%20{dep_str}%20through%20{ret_str}"
+    )
+
+    transfers = int(getattr(d, "transfers", 0) or 0)
+    return_transfers = int(getattr(d, "return_transfers", 0) or 0)
+    prev_price = getattr(d, "previous_price", None)
+    lowest_price = getattr(d, "lowest_price", None)
+    price_change = (
+        round(float(d.price) - float(prev_price), 2)
+        if prev_price is not None and abs(float(d.price) - float(prev_price)) >= 0.01
+        else None
+    )
+
+    dest_meta = get_target_metadata(dest_ap)
 
     return {
-        "id": d.id,
+        "id": getattr(d, "id", None),
         "target_id": getattr(d, "target_id", None),
         "origin": d.origin,
         "destination": d.destination,
-        "departure_date": d.departure_date.isoformat() if isinstance(d.departure_date, (date, datetime)) else str(d.departure_date),
-        "return_date": d.return_date.isoformat() if isinstance(d.return_date, (date, datetime)) else str(d.return_date),
+        "origin_airport": orig_ap,
+        "destination_airport": dest_ap,
+        "destination_airport_name": get_airport_label(dest_ap),
+        "destination_city_name": dest_meta.get("name", get_airport_label(dest_ap)),
+        "destination_flag": dest_meta.get("flag", "✈️"),
+        "departure_date": dep_str,
+        "return_date": ret_str,
+        "outbound_departure_time": getattr(d, "outbound_departure_time", None),
+        "return_departure_time": getattr(d, "return_departure_time", None),
         "duration_nights": d.duration_nights,
         "airline": d.airline,
         "flight_number": d.flight_number,
-        "price": d.price,
+        "transfers": transfers,
+        "return_transfers": return_transfers,
+        "is_direct": transfers == 0 and return_transfers == 0,
+        "price": float(d.price),
+        "previous_price": float(prev_price) if prev_price is not None else None,
+        "lowest_price": float(lowest_price) if lowest_price is not None else float(d.price),
+        "price_change": price_change,
         "currency": d.currency,
         "booking_url": d.booking_url,
         "google_flights_url": google_url,
-        "is_verified": d.is_verified,
-        "discovered_at": d.discovered_at.isoformat() if d.discovered_at else None,
+        "is_verified": bool(d.is_verified),
+        "is_pinned": bool(getattr(d, "is_pinned", False)),
+        "source": getattr(d, "source", "unknown") or "unknown",
+        "source_gate": getattr(d, "source_gate", None),
+        "status": getattr(d, "status", "active") or "active",
+        "price_updated_at": _iso_dt(getattr(d, "price_updated_at", None)),
+        "verified_at": _iso_dt(getattr(d, "verified_at", None)),
+        "discovered_at": _iso_dt(getattr(d, "discovered_at", None)),
     }
 
 
 def run_to_dict(r) -> Dict[str, Any]:
     return {
         "id": r.id,
-        "started_at": r.started_at.isoformat() if r.started_at else None,
-        "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+        "started_at": _iso_dt(r.started_at),
+        "completed_at": _iso_dt(r.completed_at),
         "routes_scanned": r.routes_scanned,
         "deals_found": r.deals_found,
         "new_qualifying_deals": r.new_qualifying_deals,
@@ -116,11 +191,37 @@ def run_to_dict(r) -> Dict[str, Any]:
 @router.get("/", response_class=HTMLResponse)
 async def dashboard_view(request: Request):
     """Render the primary single-page RoamRadar dashboard."""
+    engine = getattr(request.app.state, "engine", None)
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
     return templates.TemplateResponse(
         request=request,
         name="index.html",
-        context={"origin": "BUD"},
+        context={
+            "origin": origin,
+            "max_verifications_per_scan": settings.MAX_VERIFICATIONS_PER_SCAN,
+        },
     )
+
+
+@router.get("/health")
+def health_check(request: Request, db: Session = Depends(get_db_session)) -> Dict[str, Any]:
+    """Basic health check verifying DB access and background scheduler state."""
+    targets_count = len(get_all_targets(db))
+    scheduler = getattr(request.app.state, "scheduler", None)
+    return {
+        "status": "ok",
+        "targets_count": targets_count,
+        "scheduler_running": bool(scheduler and scheduler.is_running),
+    }
+
+
+@router.get("/api/locations/suggest")
+def suggest_locations(
+    q: str = Query("", max_length=80),
+    limit: int = Query(10, ge=1, le=25),
+) -> List[Dict[str, Any]]:
+    """Return live city and country autocomplete suggestions for adding targets."""
+    return search_locations(q, limit=limit)
 
 
 @router.get("/api/targets")
@@ -134,13 +235,29 @@ def list_targets(db: Session = Depends(get_db_session)) -> List[Dict[str, Any]]:
 def create_or_update_target(
     payload: TargetPayload, db: Session = Depends(get_db_session)
 ) -> Dict[str, Any]:
-    """Create or update a search target."""
+    """Create or update a search target by city name, country name, or IATA/country code."""
     if payload.max_nights < payload.min_nights:
         raise HTTPException(
             status_code=400,
             detail="max_nights must be greater than or equal to min_nights",
         )
-    target = upsert_target(db, payload.model_dump())
+
+    resolved = resolve_location_input(
+        destination_code=payload.destination_code,
+        destination_name=payload.destination_name,
+        query=payload.query,
+    )
+    if not resolved:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not recognize city or country. Select a suggestion from the dropdown or enter a 3-letter airport code.",
+        )
+
+    data = payload.model_dump(exclude={"query"})
+    data["destination_code"] = resolved["destination_code"]
+    data["destination_name"] = resolved["destination_name"]
+
+    target = upsert_target(db, data)
     return target_to_dict(target)
 
 
@@ -162,21 +279,102 @@ def toggle_target(target_id: int, db: Session = Depends(get_db_session)) -> Dict
     return target_to_dict(updated)
 
 
+@router.post("/api/targets/{target_id}/scan")
+async def scan_single_target(
+    target_id: int,
+    request: Request,
+    verify: bool = Query(False),
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Run an immediate focused scan for a single destination target."""
+    target = get_target_by_id(db, target_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Target not found")
+
+    engine = getattr(request.app.state, "engine", None)
+    if not engine:
+        raise HTTPException(status_code=503, detail="MonitoringEngine is not initialized")
+    if engine.is_scanning:
+        raise HTTPException(status_code=409, detail="A scan is already in progress.")
+
+    summary = await engine.run_scan(verify=verify, target_id_filter=target_id)
+    if summary.get("status") == "already_running":
+        raise HTTPException(status_code=409, detail="A scan is already in progress.")
+
+    return {
+        "run_id": summary.get("run_id"),
+        "target_id": target_id,
+        "destination_code": target.destination_code,
+        "destination_name": target.destination_name,
+        "status": summary.get("status"),
+        "deals_found": summary.get("deals_found", 0),
+        "verifications_used": summary.get("verifications_used", 0),
+    }
+
+
 @router.get("/api/deals")
 def list_deals(
     destination: Optional[str] = None,
     verified_only: bool = False,
-    limit: int = Query(50, ge=1, le=500),
+    direct_only: bool = False,
+    pinned_only: bool = False,
+    source: Optional[str] = None,
+    include_expired: bool = False,
+    limit: int = Query(200, ge=1, le=500),
     db: Session = Depends(get_db_session),
 ) -> List[Dict[str, Any]]:
-    """Return recently discovered flight deals with optional filters."""
+    """Return discovered flight deals with freshness, directness, watchlist, and verification filters."""
     deals = get_deals(
         db,
         destination=destination,
         verified_only=verified_only,
+        direct_only=direct_only,
+        pinned_only=pinned_only,
+        source=source,
+        include_expired=include_expired,
         limit=limit,
     )
     return [deal_to_dict(d) for d in deals]
+
+
+@router.patch("/api/deals/{deal_id}/pin")
+def toggle_pin_deal_endpoint(
+    deal_id: int,
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Pin or unpin a specific flight deal to the user's watchlist."""
+    updated = toggle_deal_pinned(db, deal_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Deal not found")
+    return deal_to_dict(updated)
+
+
+@router.get("/api/deals/{deal_id}/history")
+def get_deal_history_endpoint(
+    deal_id: int,
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Return chronological price history snapshots for a single deal."""
+    deal_orm = db.query(DiscoveredDealORM).filter(DiscoveredDealORM.id == deal_id).first()
+    if not deal_orm:
+        raise HTTPException(status_code=404, detail="Deal not found")
+
+    snapshots = get_deal_price_history(db, deal_id, limit=limit)
+    return {
+        "deal": deal_to_dict(deal_orm),
+        "history": [
+            {
+                "id": s.id,
+                "price": float(s.price),
+                "currency": s.currency,
+                "source": s.source,
+                "is_verified": bool(s.is_verified),
+                "recorded_at": _iso_dt(s.recorded_at),
+            }
+            for s in snapshots
+        ],
+    }
 
 
 @router.post("/api/deals/{deal_id}/verify")
@@ -185,7 +383,7 @@ async def verify_deal_endpoint(
     request: Request,
     db: Session = Depends(get_db_session),
 ) -> Dict[str, Any]:
-    """Verify live price and availability for an individual flight deal."""
+    """Verify live price and availability for an individual flight deal on exact airports."""
     deal_orm = db.query(DiscoveredDealORM).filter(DiscoveredDealORM.id == deal_id).first()
     if not deal_orm:
         raise HTTPException(status_code=404, detail="Deal not found")
@@ -200,7 +398,6 @@ async def verify_deal_endpoint(
             "deal": deal_to_dict(deal_orm),
         }
 
-    # Check if SerpApi provider is active without an API key
     if isinstance(verification_provider, SerpApiGoogleFlightsProvider) and not verification_provider.api_key:
         return {
             "verified": False,
@@ -211,41 +408,81 @@ async def verify_deal_endpoint(
     flight_deal = FlightDeal(
         origin=deal_orm.origin,
         destination=deal_orm.destination,
+        origin_airport=deal_orm.origin_airport or deal_orm.origin,
+        destination_airport=deal_orm.destination_airport or deal_orm.destination,
         departure_date=deal_orm.departure_date,
         return_date=deal_orm.return_date,
+        outbound_departure_time=deal_orm.outbound_departure_time,
+        return_departure_time=deal_orm.return_departure_time,
         airline=deal_orm.airline,
         flight_number=deal_orm.flight_number,
+        transfers=deal_orm.transfers,
+        return_transfers=deal_orm.return_transfers,
         price=deal_orm.price,
         currency=deal_orm.currency,
         booking_url=deal_orm.booking_url,
         is_verified=deal_orm.is_verified,
+        source=deal_orm.source or "unknown",
+        source_gate=deal_orm.source_gate,
+        lowest_price=deal_orm.lowest_price,
         discovered_at=deal_orm.discovered_at,
     )
 
     try:
         old_price = float(deal_orm.price)
         verified_deal = await verification_provider.verify_deal(flight_deal)
+        now = datetime.now(timezone.utc)
+
         if verified_deal.is_verified:
             live_price = float(verified_deal.price)
             is_within_tolerance = live_price <= (old_price * 1.15)
 
+            if abs(live_price - old_price) >= 0.01:
+                deal_orm.previous_price = old_price
             deal_orm.price = live_price
+            deal_orm.lowest_price = min(
+                float(deal_orm.lowest_price) if deal_orm.lowest_price is not None else old_price,
+                live_price,
+            )
             deal_orm.airline = verified_deal.airline
             deal_orm.flight_number = verified_deal.flight_number
+            if verified_deal.destination_airport:
+                deal_orm.destination_airport = verified_deal.destination_airport
+            if verified_deal.outbound_departure_time:
+                deal_orm.outbound_departure_time = verified_deal.outbound_departure_time
+            deal_orm.transfers = verified_deal.transfers
             if verified_deal.booking_url:
                 deal_orm.booking_url = verified_deal.booking_url
+            deal_orm.source = "google_flights"
+            deal_orm.source_gate = "Google Flights"
+            deal_orm.price_updated_at = now
+            deal_orm.verified_at = now
 
             if is_within_tolerance:
                 deal_orm.is_verified = True
+                deal_orm.status = "verified"
                 status_label = "verified"
-                message = f"Verified Live on Google Flights: €{live_price:.2f}"
+                message = f"Verified Live on Google Flights ({deal_orm.destination_airport}): €{live_price:.2f}"
             else:
                 deal_orm.is_verified = False
+                deal_orm.status = "price_increased"
                 status_label = "price_increased"
-                message = f"Price jumped to €{live_price:.2f} (was €{old_price:.2f}). No longer a qualifying deal."
+                message = (
+                    f"Price jumped to €{live_price:.2f} (was €{old_price:.2f}) "
+                    f"on {deal_orm.origin_airport}→{deal_orm.destination_airport}."
+                )
 
             db.commit()
             db.refresh(deal_orm)
+
+            record_price_snapshot(
+                db,
+                deal_orm,
+                price=live_price,
+                source="google_flights",
+                is_verified=is_within_tolerance,
+                force=True,
+            )
 
             deal_dict = deal_to_dict(deal_orm)
             deal_dict["old_price"] = old_price
@@ -259,15 +496,15 @@ async def verify_deal_endpoint(
                 "message": message,
                 "deal": deal_dict,
             }
-        else:
-            return {
-                "verified": False,
-                "status_label": "unverified",
-                "old_price": old_price,
-                "live_price": old_price,
-                "message": "Could not confirm live price via Google Flights.",
-                "deal": deal_to_dict(deal_orm),
-            }
+
+        return {
+            "verified": False,
+            "status_label": "unverified",
+            "old_price": old_price,
+            "live_price": old_price,
+            "message": f"No live match found on Google Flights for {flight_deal.origin_airport}→{flight_deal.destination_airport}.",
+            "deal": deal_to_dict(deal_orm),
+        }
     except Exception as exc:
         return {
             "verified": False,
@@ -275,6 +512,40 @@ async def verify_deal_endpoint(
             "message": f"Verification error: {str(exc)}",
             "deal": deal_to_dict(deal_orm),
         }
+
+
+@router.get("/api/explore")
+async def explore_anywhere(
+    request: Request,
+    max_price: float = Query(60.0, gt=0, le=1000),
+    min_nights: int = Query(2, ge=1, le=30),
+    max_nights: int = Query(7, ge=1, le=30),
+    months: int = Query(3, ge=1, le=6),
+    limit: int = Query(20, ge=1, le=20),
+) -> Dict[str, Any]:
+    """Explore cheapest live direct Ryanair round-trips from origin to anywhere in Europe."""
+    if max_nights < min_nights:
+        raise HTTPException(status_code=400, detail="max_nights must be >= min_nights")
+
+    engine = getattr(request.app.state, "engine", None)
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+
+    provider = RyanairDirectProvider(currency=settings.DEFAULT_CURRENCY)
+    deals = await provider.discover_anywhere(
+        origin=origin,
+        max_price=max_price,
+        min_nights=min_nights,
+        max_nights=max_nights,
+        months_ahead=months,
+        limit=limit,
+    )
+    deals.sort(key=lambda d: (d.price, d.departure_date))
+    return {
+        "origin": origin,
+        "source": "ryanair_direct",
+        "count": len(deals),
+        "deals": [deal_to_dict(d) for d in deals],
+    }
 
 
 @router.get("/api/runs")
@@ -287,14 +558,187 @@ def list_runs(
     return [run_to_dict(r) for r in runs]
 
 
+@router.get("/api/runs/{run_id}")
+def get_run(run_id: int, db: Session = Depends(get_db_session)) -> Dict[str, Any]:
+    """Return a single monitoring check run by ID."""
+    run = get_check_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Check run not found")
+    return run_to_dict(run)
+
+
 @router.get("/api/status")
-def get_status() -> Dict[str, Any]:
-    """Return the provider mode status (live vs mock) and origin configuration."""
+def get_status(request: Request) -> Dict[str, Any]:
+    """Return provider modes, scheduler status, and configuration summary."""
+    engine = getattr(request.app.state, "engine", None)
+    scheduler = getattr(request.app.state, "scheduler", None)
+    notifier = getattr(request.app.state, "notifier", None)
+
+    sources: List[str] = []
+    if settings.ENABLE_RYANAIR_DIRECT:
+        sources.append("ryanair_direct")
+    if settings.TRAVELPAYOUTS_TOKEN:
+        sources.append("travelpayouts")
+
+    has_live_discovery = len(sources) > 0
+    origin = getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    max_verif = getattr(engine, "max_verifications_per_scan", settings.MAX_VERIFICATIONS_PER_SCAN) if engine else settings.MAX_VERIFICATIONS_PER_SCAN
+    interval_min = getattr(scheduler, "interval_minutes", settings.SCAN_INTERVAL_MINUTES) if scheduler else settings.SCAN_INTERVAL_MINUTES
+
     return {
-        "discovery_mode": "live" if bool(settings.TRAVELPAYOUTS_TOKEN) else "mock",
+        "discovery_mode": "live" if has_live_discovery else "mock",
+        "discovery_sources": sources if sources else ["mock"],
         "verification_mode": "live" if bool(settings.SERPAPI_API_KEY) else "mock",
-        "origin": "BUD",
+        "origin": origin,
+        "origin_label": get_airport_label(origin),
+        "currency": settings.DEFAULT_CURRENCY,
+        "max_verifications_per_scan": max_verif,
+        "is_scanning": bool(engine and engine.is_scanning),
+        "scheduler_enabled": bool(scheduler and scheduler.is_running),
+        "scan_interval_minutes": interval_min,
+        "next_scan_at": scheduler.next_run_iso if scheduler else None,
+        "telegram_configured": bool(notifier and notifier.is_configured),
     }
+
+
+@router.get("/api/quota")
+async def get_quota(
+    request: Request,
+    refresh: bool = Query(False),
+) -> Dict[str, Any]:
+    """Return live API rate-limit and monthly verification quota status across providers."""
+    engine = getattr(request.app.state, "engine", None)
+    verification_provider = getattr(engine, "verification_provider", None) if engine else None
+    per_scan_cap = (
+        getattr(engine, "max_verifications_per_scan", settings.MAX_VERIFICATIONS_PER_SCAN)
+        if engine
+        else settings.MAX_VERIFICATIONS_PER_SCAN
+    )
+
+    google_info: Dict[str, Any] = {
+        "configured": bool(settings.SERPAPI_API_KEY),
+        "mode": "live" if isinstance(verification_provider, SerpApiGoogleFlightsProvider) and verification_provider.api_key else "mock",
+        "plan_name": None,
+        "monthly_limit": None,
+        "used_this_month": None,
+        "remaining": None,
+        "hourly_used": None,
+        "hourly_limit": None,
+        "per_scan_cap": per_scan_cap,
+    }
+
+    if isinstance(verification_provider, SerpApiGoogleFlightsProvider) and verification_provider.api_key:
+        account_quota = await verification_provider.get_account_quota(force_refresh=refresh)
+        if account_quota:
+            google_info.update(account_quota)
+
+    return {
+        "google_flights": google_info,
+        "ryanair_direct": {
+            "enabled": bool(settings.ENABLE_RYANAIR_DIRECT),
+            "limit_label": "Unlimited (live direct)",
+        },
+        "travelpayouts": {
+            "configured": bool(settings.TRAVELPAYOUTS_TOKEN),
+            "limit_label": "Unlimited (soft rate limit)",
+        },
+    }
+
+
+@router.get("/api/settings")
+def get_runtime_settings(
+    request: Request, db: Session = Depends(get_db_session)
+) -> Dict[str, Any]:
+    """Return editable local runtime preferences."""
+    engine = getattr(request.app.state, "engine", None)
+    scheduler = getattr(request.app.state, "scheduler", None)
+    notifier = getattr(request.app.state, "notifier", None)
+
+    origin = get_app_setting(db, "origin") or (
+        getattr(engine, "origin", settings.DEFAULT_ORIGIN) if engine else settings.DEFAULT_ORIGIN
+    )
+    interval_raw = get_app_setting(db, "scan_interval_minutes")
+    interval_min = (
+        int(interval_raw)
+        if interval_raw and interval_raw.isdigit()
+        else (getattr(scheduler, "interval_minutes", settings.SCAN_INTERVAL_MINUTES) if scheduler else settings.SCAN_INTERVAL_MINUTES)
+    )
+    cap_raw = get_app_setting(db, "max_verifications_per_scan")
+    verif_cap = (
+        int(cap_raw)
+        if cap_raw and cap_raw.isdigit()
+        else (getattr(engine, "max_verifications_per_scan", settings.MAX_VERIFICATIONS_PER_SCAN) if engine else settings.MAX_VERIFICATIONS_PER_SCAN)
+    )
+
+    return {
+        "origin": origin,
+        "origin_label": get_airport_label(origin),
+        "currency": settings.DEFAULT_CURRENCY,
+        "scan_interval_minutes": interval_min,
+        "max_verifications_per_scan": verif_cap,
+        "telegram_configured": bool(notifier and notifier.is_configured),
+        "travelpayouts_configured": bool(settings.TRAVELPAYOUTS_TOKEN),
+        "serpapi_configured": bool(settings.SERPAPI_API_KEY),
+    }
+
+
+@router.patch("/api/settings")
+def update_runtime_settings(
+    payload: SettingsUpdatePayload,
+    request: Request,
+    db: Session = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Update local origin airport, scan interval, and verification cap without restarting."""
+    engine = getattr(request.app.state, "engine", None)
+    scheduler = getattr(request.app.state, "scheduler", None)
+
+    if payload.origin is not None:
+        resolved = resolve_location_input(query=payload.origin)
+        if not resolved or resolved.get("kind") == "country":
+            # Allow raw 3-letter airport code if typed directly
+            raw = payload.origin.strip().upper()
+            if len(raw) == 3 and raw.isalpha():
+                new_origin = raw
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Origin must be a city or 3-letter airport code (e.g. Budapest, Vienna, BUD, VIE).",
+                )
+        else:
+            airports = resolved.get("airports") or [resolved["destination_code"]]
+            new_origin = airports[0]
+
+        set_app_setting(db, "origin", new_origin)
+        if engine is not None:
+            engine.origin = new_origin
+
+    if payload.scan_interval_minutes is not None:
+        set_app_setting(db, "scan_interval_minutes", str(payload.scan_interval_minutes))
+        if scheduler is not None:
+            scheduler.update_interval(payload.scan_interval_minutes)
+
+    if payload.max_verifications_per_scan is not None:
+        set_app_setting(db, "max_verifications_per_scan", str(payload.max_verifications_per_scan))
+        if engine is not None:
+            engine.max_verifications_per_scan = payload.max_verifications_per_scan
+
+    return get_runtime_settings(request, db)
+
+
+@router.post("/api/alerts/test")
+async def send_test_alert(request: Request) -> Dict[str, Any]:
+    """Send a test notification to verify Telegram alert delivery."""
+    notifier = getattr(request.app.state, "notifier", None)
+    if not notifier or not notifier.is_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Telegram is not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.",
+        )
+
+    sent = await notifier.send_test_message()
+    if not sent:
+        raise HTTPException(status_code=502, detail="Failed to deliver Telegram test message.")
+    return {"status": "sent", "channel": notifier.channel}
 
 
 @router.post("/api/scan")
@@ -307,6 +751,9 @@ async def trigger_scan(
     if not engine:
         raise HTTPException(status_code=503, detail="MonitoringEngine is not initialized")
 
+    if engine.is_scanning:
+        raise HTTPException(status_code=409, detail="A scan is already in progress.")
+
     should_verify = verify
     if not should_verify:
         try:
@@ -317,8 +764,9 @@ async def trigger_scan(
             pass
 
     summary = await engine.run_scan(verify=should_verify)
+    if summary.get("status") == "already_running":
+        raise HTTPException(status_code=409, detail="A scan is already in progress.")
 
-    # Convert FlightDeal objects in summary to JSON-serializable dictionaries
     qualifying = [
         d.model_dump(mode="json") if hasattr(d, "model_dump") else d
         for d in summary.get("new_qualifying_deals", [])
@@ -333,6 +781,8 @@ async def trigger_scan(
         "status": summary.get("status"),
         "routes_scanned": summary.get("routes_scanned"),
         "deals_found": summary.get("deals_found"),
+        "verifications_used": summary.get("verifications_used", 0),
+        "alerts_sent": summary.get("alerts_sent", 0),
         "new_qualifying_deals_count": summary.get("new_qualifying_deals_count"),
         "new_qualifying_deals": qualifying,
         "deals": all_deals,

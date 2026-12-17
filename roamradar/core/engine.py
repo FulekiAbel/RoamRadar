@@ -1,15 +1,20 @@
-"""Monitoring engine orchestrating target retrieval, deal sweeps, verification, and persistence."""
+"""Monitoring engine orchestrating target retrieval, deal sweeps, verification, persistence, and alerts."""
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import date, datetime, timezone
 import logging
 from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session, sessionmaker
 
+from roamradar.config import settings
 from roamradar.core.models import FlightDeal, SearchTarget
 from roamradar.db.repository import (
     finish_check_run,
-    get_active_targets,
+    get_active_target_records,
+    get_target_by_id,
     is_deal_alertable,
+    prune_expired_deals,
+    record_alert_sent,
     save_deal,
     start_check_run,
 )
@@ -31,110 +36,213 @@ def compute_month_window(start_dt: datetime, window_months: int) -> tuple[str, s
 
 
 class MonitoringEngine:
-    """Core flight deal monitoring orchestrator."""
+    """Core flight deal monitoring orchestrator with quota guardrails and scan locking."""
 
     def __init__(
         self,
         db_session_factory: sessionmaker[Session],
         discovery_provider: FlightDiscoveryProvider,
         verification_provider: Optional[FlightVerificationProvider] = None,
-        origin: str = "BUD",
+        notifier: Optional[Any] = None,
+        origin: Optional[str] = None,
+        max_verifications_per_scan: Optional[int] = None,
     ):
         self.session_factory = db_session_factory
         self.discovery_provider = discovery_provider
         self.verification_provider = verification_provider
-        self.origin = origin.upper()
+        self.notifier = notifier
+        self.origin = (origin or settings.DEFAULT_ORIGIN or "BUD").upper()
+        self.max_verifications_per_scan = (
+            settings.MAX_VERIFICATIONS_PER_SCAN
+            if max_verifications_per_scan is None
+            else max_verifications_per_scan
+        )
+        self._scan_lock = asyncio.Lock()
 
-    async def run_scan(self, verify: bool = True) -> Dict[str, Any]:
-        """Execute a full monitoring sweep across all active targets.
+    @property
+    def is_scanning(self) -> bool:
+        """Return True if a monitoring scan is currently in progress."""
+        return self._scan_lock.locked()
 
-        1. Records start of check run in DB.
-        2. Retrieves active enabled search targets.
-        3. Discovers candidate deals across target date windows.
-        4. Filters matching deals and persists them.
-        5. Identifies alertable deals (deduplication / significant price drop).
-        6. Verifies exact dates with verification provider if enabled.
-        7. Finalizes check run metrics and returns scan summary.
-        """
-        routes_scanned = 0
-        deals_found = 0
-        new_qualifying_deals: List[FlightDeal] = []
-        all_deals: List[FlightDeal] = []
+    async def run_scan(
+        self, verify: bool = False, target_id_filter: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Execute a monitoring sweep across all active targets (or a single target when target_id_filter is set)."""
+        if self._scan_lock.locked():
+            return {
+                "run_id": None,
+                "status": "already_running",
+                "routes_scanned": 0,
+                "deals_found": 0,
+                "new_qualifying_deals_count": 0,
+                "new_qualifying_deals": [],
+                "all_deals": [],
+            }
 
-        now = datetime.now(timezone.utc)
+        async with self._scan_lock:
+            routes_scanned = 0
+            deals_found = 0
+            verifications_used = 0
+            alerts_sent = 0
+            new_qualifying_deals: List[FlightDeal] = []
+            all_deals: List[FlightDeal] = []
 
-        with self.session_factory() as db:
-            run = start_check_run(db)
-            run_id = run.id
+            now = datetime.now(timezone.utc)
+            today = date.today()
 
-            try:
-                targets = get_active_targets(db)
+            with self.session_factory() as db:
+                prune_expired_deals(db, today=today)
+                run = start_check_run(db)
+                run_id = run.id
 
-                for target in targets:
-                    from_month, to_month = compute_month_window(now, target.window_months)
-                    discovered = await self.discovery_provider.discover_deals(
-                        origin=self.origin,
-                        target=target,
-                        from_month=from_month,
-                        to_month=to_month,
-                    )
-                    routes_scanned += 1
+                try:
+                    if target_id_filter is not None:
+                        rec = get_target_by_id(db, target_id_filter)
+                        target_records = (
+                            [
+                                (
+                                    rec.id,
+                                    SearchTarget(
+                                        destination_code=rec.destination_code,
+                                        destination_name=rec.destination_name,
+                                        max_price=rec.max_price,
+                                        min_nights=rec.min_nights,
+                                        max_nights=rec.max_nights,
+                                        window_months=rec.window_months,
+                                        direct_only=bool(getattr(rec, "direct_only", True)),
+                                        enabled=True,
+                                    ),
+                                )
+                            ]
+                            if rec is not None
+                            else []
+                        )
+                    else:
+                        target_records = get_active_target_records(db)
 
-                    for deal in discovered:
-                        if not target.matches(deal):
-                            continue
+                    for target_id, target in target_records:
+                        from_month, to_month = compute_month_window(now, target.window_months)
+                        discovered = await self.discovery_provider.discover_deals(
+                            origin=self.origin,
+                            target=target,
+                            from_month=from_month,
+                            to_month=to_month,
+                        )
+                        routes_scanned += 1
 
-                        # Persist discovered candidate deal
-                        save_deal(db, deal)
-                        deals_found += 1
-                        all_deals.append(deal)
+                        # Filter to future matching deals and inspect cheapest first
+                        matching = [
+                            d
+                            for d in discovered
+                            if d.departure_date >= today and target.matches(d)
+                        ]
+                        matching.sort(key=lambda d: d.price)
 
-                        # Check if deal is alertable (not yet alerted or >= €2.00 price drop)
-                        if is_deal_alertable(db, deal):
-                            if verify and self.verification_provider is not None:
+                        for deal in matching:
+                            final_deal = deal
+
+                            # Check alertability before optional verification
+                            alertable = is_deal_alertable(db, deal)
+
+                            # Only call live verification provider on unverified alertable deals
+                            # and respect per-scan quota guardrail
+                            if (
+                                alertable
+                                and verify
+                                and not deal.is_verified
+                                and self.verification_provider is not None
+                                and verifications_used < self.max_verifications_per_scan
+                            ):
+                                verifications_used += 1
+                                old_price = deal.price
                                 verified_deal = await self.verification_provider.verify_deal(deal)
-                                if verified_deal.is_verified and target.matches(verified_deal):
-                                    new_qualifying_deals.append(verified_deal)
-                            else:
-                                new_qualifying_deals.append(deal)
 
-                finish_check_run(
-                    db=db,
-                    run_id=run_id,
-                    routes_scanned=routes_scanned,
-                    deals_found=deals_found,
-                    new_deals=len(new_qualifying_deals),
-                    error=None,
-                )
+                                if verified_deal.is_verified:
+                                    within_tolerance = verified_deal.price <= (old_price * 1.15)
+                                    if within_tolerance and target.matches(verified_deal):
+                                        final_deal = verified_deal
+                                    else:
+                                        # Price jumped beyond tolerance or target ceiling:
+                                        # persist truthful price with status='price_increased'
+                                        jumped_deal = verified_deal.model_copy(
+                                            update={
+                                                "is_verified": False,
+                                                "status": "price_increased",
+                                                "previous_price": old_price,
+                                            }
+                                        )
+                                        save_deal(db, jumped_deal, target_id=target_id)
+                                        continue
+                                else:
+                                    # Verification failed / not found on Google Flights: save candidate as unverified
+                                    save_deal(db, deal, target_id=target_id)
+                                    deals_found += 1
+                                    all_deals.append(deal)
+                                    continue
 
-                return {
-                    "run_id": run_id,
-                    "status": "completed",
-                    "routes_scanned": routes_scanned,
-                    "deals_found": deals_found,
-                    "new_qualifying_deals_count": len(new_qualifying_deals),
-                    "new_qualifying_deals": new_qualifying_deals,
-                    "all_deals": all_deals,
-                }
+                            # Persist the final (discovered or verified) deal with target_id & price history
+                            save_deal(db, final_deal, target_id=target_id)
+                            deals_found += 1
+                            all_deals.append(final_deal)
 
-            except Exception as exc:
-                logger.exception(f"Error during monitoring scan: {exc}")
-                finish_check_run(
-                    db=db,
-                    run_id=run_id,
-                    routes_scanned=routes_scanned,
-                    deals_found=deals_found,
-                    new_deals=0,
-                    error=str(exc),
-                )
-                return {
-                    "run_id": run_id,
-                    "status": "failed",
-                    "error": str(exc),
-                    "routes_scanned": routes_scanned,
-                    "deals_found": deals_found,
-                    "new_qualifying_deals_count": 0,
-                    "new_qualifying_deals": [],
-                    "all_deals": all_deals,
-                }
+                            if alertable:
+                                # If verify=True was requested, only qualify verified deals
+                                # (or deals left unverified because verification cap was reached)
+                                if not verify or final_deal.is_verified or self.verification_provider is None:
+                                    new_qualifying_deals.append(final_deal)
+                                    if self.notifier is not None and getattr(self.notifier, "is_configured", False):
+                                        try:
+                                            sent = await self.notifier.send_deal_alert(final_deal, target)
+                                            if sent:
+                                                record_alert_sent(
+                                                    db,
+                                                    final_deal,
+                                                    channel=getattr(self.notifier, "channel", "telegram"),
+                                                )
+                                                alerts_sent += 1
+                                        except Exception as notify_err:
+                                            logger.warning(f"Failed sending alert for {final_deal.destination}: {notify_err}")
 
+                    finish_check_run(
+                        db=db,
+                        run_id=run_id,
+                        routes_scanned=routes_scanned,
+                        deals_found=deals_found,
+                        new_deals=len(new_qualifying_deals),
+                        error=None,
+                    )
+
+                    return {
+                        "run_id": run_id,
+                        "status": "completed",
+                        "routes_scanned": routes_scanned,
+                        "deals_found": deals_found,
+                        "verifications_used": verifications_used,
+                        "alerts_sent": alerts_sent,
+                        "new_qualifying_deals_count": len(new_qualifying_deals),
+                        "new_qualifying_deals": new_qualifying_deals,
+                        "all_deals": all_deals,
+                    }
+
+                except Exception as exc:
+                    logger.exception(f"Error during monitoring scan: {exc}")
+                    finish_check_run(
+                        db=db,
+                        run_id=run_id,
+                        routes_scanned=routes_scanned,
+                        deals_found=deals_found,
+                        new_deals=0,
+                        error=str(exc),
+                    )
+                    return {
+                        "run_id": run_id,
+                        "status": "failed",
+                        "error": str(exc),
+                        "routes_scanned": routes_scanned,
+                        "deals_found": deals_found,
+                        "verifications_used": verifications_used,
+                        "alerts_sent": alerts_sent,
+                        "new_qualifying_deals_count": 0,
+                        "new_qualifying_deals": [],
+                        "all_deals": all_deals,
+                    }

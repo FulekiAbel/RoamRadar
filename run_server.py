@@ -1,7 +1,13 @@
-"""Development and production entrypoint script for RoamRadar web dashboard."""
+"""Entrypoint script for RoamRadar local web dashboard and background monitor."""
 
 import uvicorn
 
-if __name__ == "__main__":
-    uvicorn.run("roamradar.web.app:app", host="127.0.0.1", port=8000, reload=True)
+from roamradar.config import settings
 
+if __name__ == "__main__":
+    uvicorn.run(
+        "roamradar.web.app:app",
+        host=settings.HOST,
+        port=settings.PORT,
+        reload=(settings.ROAMRADAR_ENV == "development"),
+    )

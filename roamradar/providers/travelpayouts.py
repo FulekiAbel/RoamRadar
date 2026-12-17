@@ -1,11 +1,17 @@
-"""Travelpayouts Data API flight discovery provider."""
+"""Travelpayouts Data API flight discovery provider with airport & cache-freshness parsing."""
 
+import asyncio
+from datetime import date, datetime, timezone
 import logging
-from datetime import date, datetime
 from typing import List, Optional
+from urllib.parse import parse_qs, urlparse
 import httpx
 
 from roamradar.config import settings
+from roamradar.core.airports import (
+    get_travelpayouts_destinations_for_target,
+    resolve_airline_name,
+)
 from roamradar.core.models import FlightDeal, SearchTarget
 from roamradar.providers.base import FlightDiscoveryProvider
 
@@ -23,7 +29,6 @@ def generate_month_range(from_month: str, to_month: str) -> List[str]:
     curr = start_dt
     while curr <= end_dt:
         months.append(curr.strftime("%Y-%m"))
-        # Advance 1 month
         if curr.month == 12:
             curr = curr.replace(year=curr.year + 1, month=1)
         else:
@@ -31,8 +36,25 @@ def generate_month_range(from_month: str, to_month: str) -> List[str]:
     return months
 
 
+def parse_aviasales_search_date(link: str) -> Optional[date]:
+    """Extract cached search_date (DDMMYYYY) from an Aviasales deep-link query string."""
+    if not link or "search_date=" not in link:
+        return None
+    try:
+        parsed = urlparse(link)
+        values = parse_qs(parsed.query).get("search_date")
+        if not values:
+            return None
+        raw = values[0].strip()
+        if len(raw) == 8 and raw.isdigit():
+            return datetime.strptime(raw, "%d%m%Y").date()
+    except Exception:
+        return None
+    return None
+
+
 class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
-    """Discovers flights using Travelpayouts / Aviasales Data API."""
+    """Discovers candidate flights using Travelpayouts / Aviasales cached Data API."""
 
     BASE_URL = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates"
 
@@ -40,9 +62,15 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
         self,
         token: Optional[str] = None,
         client: Optional[httpx.AsyncClient] = None,
+        max_cache_age_days: Optional[int] = None,
+        currency: Optional[str] = None,
     ):
         self.token = settings.TRAVELPAYOUTS_TOKEN if token is None else token
         self._client = client
+        self.max_cache_age_days = (
+            settings.MAX_CACHE_AGE_DAYS if max_cache_age_days is None else max_cache_age_days
+        )
+        self.currency = (currency or settings.DEFAULT_CURRENCY or "EUR").lower()
 
     async def discover_deals(
         self,
@@ -51,7 +79,7 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
         from_month: str,
         to_month: str,
     ) -> List[FlightDeal]:
-        """Query Travelpayouts API across given months and filter qualifying deals."""
+        """Query Travelpayouts API across given months and filter fresh qualifying deals."""
         if not self.token:
             logger.warning(
                 "TRAVELPAYOUTS_TOKEN is missing. Cannot fetch live data from Travelpayouts."
@@ -59,7 +87,11 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
             return []
 
         months = generate_month_range(from_month, to_month)
+        dest_codes = get_travelpayouts_destinations_for_target(target.destination_code)
         deals: List[FlightDeal] = []
+        today = date.today()
+        rate_limited = False
+        semaphore = asyncio.Semaphore(6)
 
         headers = {
             "x-access-token": self.token,
@@ -72,30 +104,40 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
             client = httpx.AsyncClient(timeout=15.0)
             should_close_client = True
 
-        try:
-            for month in months:
-                params = {
-                    "origin": origin.upper(),
-                    "destination": target.destination_code.upper(),
-                    "departure_at": month,
-                    "one_way": "false",
-                    "currency": "eur",
-                    "sorting": "price",
-                    "token": self.token,
-                }
+        async def _fetch_dest_month(dest_query_code: str, month: str) -> List[FlightDeal]:
+            nonlocal rate_limited
+            if rate_limited:
+                return []
 
+            params = {
+                "origin": origin.upper(),
+                "destination": dest_query_code.upper(),
+                "departure_at": month,
+                "one_way": "false",
+                "currency": self.currency,
+                "sorting": "price",
+                "token": self.token,
+            }
+            if target.direct_only:
+                params["direct"] = "true"
+
+            month_deals: List[FlightDeal] = []
+            async with semaphore:
+                if rate_limited:
+                    return []
                 try:
                     response = await client.get(
                         self.BASE_URL, params=params, headers=headers
                     )
                     if response.status_code == 429:
                         logger.warning("Travelpayouts API rate limit reached (HTTP 429).")
-                        break
+                        rate_limited = True
+                        return []
                     if response.status_code != 200:
                         logger.warning(
                             f"Travelpayouts API returned status {response.status_code}: {response.text}"
                         )
-                        continue
+                        return []
 
                     data = response.json()
                     flights_raw = data.get("data", [])
@@ -104,8 +146,10 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
 
                     for item in flights_raw:
                         try:
-                            dep_str = item.get("departure_at", "")[:10]
-                            ret_str = item.get("return_at", "")[:10]
+                            dep_raw = item.get("departure_at", "")
+                            ret_raw = item.get("return_at", "")
+                            dep_str = dep_raw[:10]
+                            ret_str = ret_raw[:10]
                             if not dep_str or not ret_str:
                                 continue
 
@@ -114,46 +158,104 @@ class TravelpayoutsDataApiProvider(FlightDiscoveryProvider):
                             if ret_date < dep_date:
                                 continue
 
+                            link = item.get("link", "")
+                            cache_date = parse_aviasales_search_date(link)
+                            if (
+                                cache_date is not None
+                                and self.max_cache_age_days is not None
+                                and (today - cache_date).days > self.max_cache_age_days
+                            ):
+                                continue
+
                             price = float(item.get("price", 0))
-                            airline = item.get("airline", "Unknown")
+                            if price <= 0:
+                                continue
+
+                            raw_airline = item.get("airline", "Unknown")
+                            airline = resolve_airline_name(raw_airline)
                             flight_num = item.get("flight_number")
                             flight_number_str = (
-                                str(flight_num) if flight_num is not None else None
+                                f"{raw_airline.upper()} {flight_num}"
+                                if flight_num is not None and len(str(raw_airline).strip()) == 2
+                                else (str(flight_num) if flight_num is not None else None)
                             )
 
-                            link = item.get("link", "")
+                            origin_ap = (
+                                item.get("origin_airport") or item.get("origin") or origin
+                            ).upper()
+                            dest_ap = (
+                                item.get("destination_airport")
+                                or item.get("destination")
+                                or dest_query_code
+                            ).upper()
+
+                            transfers = int(item.get("transfers") or 0)
+                            return_transfers = int(item.get("return_transfers") or 0)
+                            gate = item.get("gate") or "Aviasales OTA"
+
                             booking_url = (
                                 f"https://www.aviasales.com{link}"
                                 if link and not link.startswith("http")
                                 else link or None
                             )
 
+                            price_updated_at = (
+                                datetime(
+                                    cache_date.year,
+                                    cache_date.month,
+                                    cache_date.day,
+                                    tzinfo=timezone.utc,
+                                )
+                                if cache_date is not None
+                                else datetime.now(timezone.utc)
+                            )
+
                             deal = FlightDeal(
-                                origin=item.get("origin", origin).upper(),
-                                destination=item.get("destination", target.destination_code).upper(),
+                                origin=origin.upper(),
+                                destination=target.destination_code.upper(),
+                                origin_airport=origin_ap,
+                                destination_airport=dest_ap,
                                 departure_date=dep_date,
                                 return_date=ret_date,
+                                outbound_departure_time=dep_raw[11:16] if len(dep_raw) >= 16 else None,
+                                return_departure_time=ret_raw[11:16] if len(ret_raw) >= 16 else None,
                                 airline=airline,
                                 flight_number=flight_number_str,
+                                transfers=transfers,
+                                return_transfers=return_transfers,
                                 price=price,
-                                currency=item.get("currency", "EUR").upper(),
+                                currency=(item.get("currency") or self.currency).upper(),
                                 booking_url=booking_url,
                                 is_verified=False,
+                                source="travelpayouts",
+                                source_gate=gate,
+                                price_updated_at=price_updated_at,
+                                status="active",
                             )
 
                             if target.matches(deal):
-                                deals.append(deal)
+                                month_deals.append(deal)
                         except Exception as parse_err:
                             logger.debug(f"Failed to parse flight item: {parse_err}")
                             continue
-
                 except httpx.RequestError as exc:
-                    logger.error(f"Network error querying Travelpayouts for {month}: {exc}")
-                    continue
+                    logger.error(
+                        f"Network error querying Travelpayouts for {dest_query_code} {month}: {exc}"
+                    )
+            return month_deals
 
+        try:
+            tasks = [
+                _fetch_dest_month(dc, m)
+                for dc in dest_codes
+                for m in months
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, list):
+                    deals.extend(res)
         finally:
             if should_close_client:
                 await client.aclose()
 
         return deals
-

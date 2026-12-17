@@ -155,10 +155,12 @@ def test_travelpayouts_request_and_parsing():
         deal = deals[0]
         assert deal.origin == "BUD"
         assert deal.destination == "LON"
+        assert deal.destination_airport == "LON"
         assert deal.price == 54.0
         assert deal.duration_nights == 4
-        assert deal.airline == "W6"
-        assert deal.flight_number == "2201"
+        assert deal.airline == "Wizz Air"
+        assert deal.flight_number == "W6 2201"
+        assert deal.source == "travelpayouts"
         assert deal.booking_url == "https://www.aviasales.com/search/BUD0512LON09121"
 
     asyncio.run(_run())
@@ -242,7 +244,9 @@ def test_serpapi_request_and_verification():
         assert "engine=google_flights" in str(req.url)
         assert "type=1" in str(req.url)
         assert "departure_id=BUD" in str(req.url)
-        assert "arrival_id=LON" in str(req.url)
+        # Metro code LON must be expanded into concrete Google Flights airport codes
+        assert "arrival_id=STN%2CLTN%2CLGW%2CLHR%2CLCY" in str(req.url)
+        assert "stops=1" in str(req.url)
         assert "outbound_date=2026-12-05" in str(req.url)
         assert "return_date=2026-12-09" in str(req.url)
         assert "api_key=serp_key_123" in str(req.url)
@@ -251,6 +255,301 @@ def test_serpapi_request_and_verification():
         assert verified.price == 48.0
         assert verified.airline == "Wizz Air"
         assert verified.flight_number == "W6 2201"
+        assert verified.destination_airport == "LTN"
+        assert verified.source == "google_flights"
         assert verified.booking_url == "https://www.google.com/travel/flights?q=test"
+
+    asyncio.run(_run())
+
+
+def test_serpapi_uses_exact_destination_airport():
+    async def _run():
+        recorded_requests = []
+
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            recorded_requests.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "best_flights": [
+                        {
+                            "flights": [
+                                {
+                                    "departure_airport": {"id": "BUD", "time": "2027-02-20 18:50"},
+                                    "arrival_airport": {"id": "CRL"},
+                                    "airline": "Ryanair",
+                                    "flight_number": "FR 54",
+                                }
+                            ],
+                            "price": 44.0,
+                        }
+                    ]
+                },
+            )
+
+        transport = httpx.MockTransport(mock_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = SerpApiGoogleFlightsProvider(api_key="serp_key_123", client=client)
+            candidate = FlightDeal(
+                origin="BUD",
+                destination="BRU",
+                destination_airport="CRL",
+                departure_date=date(2027, 2, 20),
+                return_date=date(2027, 2, 27),
+                airline="Ryanair",
+                price=42.0,
+            )
+            verified = await provider.verify_deal(candidate)
+
+        assert len(recorded_requests) == 1
+        assert "arrival_id=CRL" in str(recorded_requests[0].url)
+        assert verified.is_verified is True
+        assert verified.destination_airport == "CRL"
+        assert verified.price == 44.0
+
+    asyncio.run(_run())
+
+
+def test_travelpayouts_filters_stale_cache_and_extracts_airport():
+    from datetime import timedelta
+
+    async def _run():
+        today = date.today()
+        fresh_str = today.strftime("%d%m%Y")
+        stale_str = (today - timedelta(days=5)).strftime("%d%m%Y")
+
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "origin": "BUD",
+                            "origin_airport": "BUD",
+                            "destination": "BRU",
+                            "destination_airport": "CRL",
+                            "departure_at": "2027-02-10T06:15:00+01:00",
+                            "return_at": "2027-02-14T09:00:00+01:00",
+                            "price": 45.0,
+                            "airline": "W6",
+                            "flight_number": "2281",
+                            "transfers": 0,
+                            "return_transfers": 0,
+                            "gate": "Kupi.com",
+                            "link": f"/search/BUD1002BRU14021?search_date={fresh_str}",
+                        },
+                        {
+                            "origin": "BUD",
+                            "origin_airport": "BUD",
+                            "destination": "BRU",
+                            "destination_airport": "CRL",
+                            "departure_at": "2027-02-15T06:15:00+01:00",
+                            "return_at": "2027-02-18T09:00:00+01:00",
+                            "price": 29.0,
+                            "airline": "W6",
+                            "flight_number": "2281",
+                            "transfers": 0,
+                            "return_transfers": 0,
+                            "gate": "OldOTA",
+                            "link": f"/search/BUD1502BRU18021?search_date={stale_str}",
+                        },
+                    ]
+                },
+            )
+
+        transport = httpx.MockTransport(mock_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            provider = TravelpayoutsDataApiProvider(
+                token="tok", client=client, max_cache_age_days=2
+            )
+            target = SearchTarget(destination_code="BRU", destination_name="Brussels", max_price=65.0)
+            deals = await provider.discover_deals("BUD", target, "2027-02", "2027-02")
+
+        assert len(deals) == 1
+        assert deals[0].destination == "BRU"
+        assert deals[0].destination_airport == "CRL"
+        assert deals[0].airline == "Wizz Air"
+        assert deals[0].source_gate == "Kupi.com"
+        assert "Flights%20to%20CRL%20from%20BUD" in deals[0].google_flights_url
+
+    asyncio.run(_run())
+
+
+def test_ryanair_direct_provider_and_composite_priority():
+    from roamradar.providers.composite import CompositeDiscoveryProvider
+    from roamradar.providers.ryanair import RyanairDirectProvider
+
+    async def _run():
+        def ryanair_handler(request: httpx.Request) -> httpx.Response:
+            if "arrivalAirportIataCode=CRL" not in str(request.url):
+                return httpx.Response(200, json={"fares": []})
+            return httpx.Response(
+                200,
+                json={
+                    "fares": [
+                        {
+                            "outbound": {
+                                "departureAirport": {"iataCode": "BUD"},
+                                "arrivalAirport": {"iataCode": "CRL"},
+                                "departureDate": "2027-02-20T18:50:00",
+                                "flightNumber": "FR54",
+                                "price": {"value": 20.99, "currencyCode": "EUR"},
+                                "priceUpdated": 1797504955000,
+                            },
+                            "inbound": {
+                                "departureAirport": {"iataCode": "CRL"},
+                                "arrivalAirport": {"iataCode": "BUD"},
+                                "departureDate": "2027-02-24T21:20:00",
+                                "price": {"value": 18.99, "currencyCode": "EUR"},
+                            },
+                            "summary": {
+                                "price": {"value": 39.98, "currencyCode": "EUR"}
+                            },
+                        }
+                    ]
+                },
+            )
+
+        def tp_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "origin": "BUD",
+                            "origin_airport": "BUD",
+                            "destination": "BRU",
+                            "destination_airport": "CRL",
+                            "departure_at": "2027-02-20T18:50:00+01:00",
+                            "return_at": "2027-02-24T21:20:00+01:00",
+                            "price": 31.0,  # Cheaper stale OTA cache for same Ryanair flight
+                            "airline": "FR",
+                            "flight_number": "54",
+                            "transfers": 0,
+                            "return_transfers": 0,
+                            "link": "/search/BUD2002BRU24021",
+                        }
+                    ]
+                },
+            )
+
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(ryanair_handler)) as r_client,
+            httpx.AsyncClient(transport=httpx.MockTransport(tp_handler)) as t_client,
+        ):
+            ryanair = RyanairDirectProvider(client=r_client)
+            tp = TravelpayoutsDataApiProvider(token="tok", client=t_client)
+            composite = CompositeDiscoveryProvider([tp, ryanair])
+            target = SearchTarget(destination_code="BRU", destination_name="Brussels", max_price=65.0)
+            deals = await composite.discover_deals("BUD", target, "2027-02", "2027-02")
+
+        assert len(deals) == 1
+        d = deals[0]
+        assert d.source == "ryanair_direct"
+        assert d.is_verified is True
+        assert d.price == 39.98
+        assert d.destination_airport == "CRL"
+        assert d.outbound_departure_time == "18:50"
+        assert "ryanair.com" in (d.booking_url or "")
+
+    asyncio.run(_run())
+
+
+def test_country_target_expands_top_3_cities_in_providers():
+    from roamradar.providers.ryanair import RyanairDirectProvider
+
+    async def _run():
+        ryanair_airports_queried = set()
+        tp_destinations_queried = set()
+
+        def ryanair_handler(request: httpx.Request) -> httpx.Response:
+            ap = request.url.params.get("arrivalAirportIataCode")
+            ryanair_airports_queried.add(ap)
+            if ap == "AGP":
+                return httpx.Response(
+                    200,
+                    json={
+                        "fares": [
+                            {
+                                "outbound": {
+                                    "departureAirport": {"iataCode": "BUD"},
+                                    "arrivalAirport": {"iataCode": "AGP"},
+                                    "departureDate": "2027-02-10T10:00:00",
+                                    "flightNumber": "FR100",
+                                    "price": {"value": 24.0, "currencyCode": "EUR"},
+                                },
+                                "inbound": {
+                                    "departureAirport": {"iataCode": "AGP"},
+                                    "arrivalAirport": {"iataCode": "BUD"},
+                                    "departureDate": "2027-02-14T14:00:00",
+                                    "price": {"value": 25.0, "currencyCode": "EUR"},
+                                },
+                                "summary": {"price": {"value": 49.0, "currencyCode": "EUR"}},
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"fares": []})
+
+        def tp_handler(request: httpx.Request) -> httpx.Response:
+            dest = request.url.params.get("destination")
+            tp_destinations_queried.add(dest)
+            return httpx.Response(200, json={"data": []})
+
+        spain_target = SearchTarget(
+            destination_code="ES",
+            destination_name="Spain",
+            max_price=70.0,
+            min_nights=2,
+            max_nights=7,
+        )
+
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(ryanair_handler)) as r_client,
+            httpx.AsyncClient(transport=httpx.MockTransport(tp_handler)) as t_client,
+        ):
+            r_deals = await RyanairDirectProvider(client=r_client).discover_deals(
+                "BUD", spain_target, "2027-02", "2027-02"
+            )
+            await TravelpayoutsDataApiProvider(token="tok", client=t_client).discover_deals(
+                "BUD", spain_target, "2027-02", "2027-02"
+            )
+
+        # Spain expands to Madrid (MAD), Barcelona (BCN/GRO/REU), and Malaga (AGP)
+        assert {"MAD", "BCN", "AGP"}.issubset(ryanair_airports_queried)
+        assert tp_destinations_queried == {"MAD", "BCN", "AGP"}
+        assert len(r_deals) == 1
+        assert r_deals[0].destination == "ES"
+        assert r_deals[0].destination_airport == "AGP"
+        assert r_deals[0].price == 49.0
+
+    asyncio.run(_run())
+
+
+def test_serpapi_account_quota_lookup():
+    async def _run():
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/account.json"
+            return httpx.Response(
+                200,
+                json={
+                    "plan_name": "Free Plan",
+                    "searches_per_month": 250,
+                    "this_month_usage": 12,
+                    "total_searches_left": 238,
+                    "this_hour_searches": 2,
+                    "account_rate_limit_per_hour": 250,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+            provider = SerpApiGoogleFlightsProvider(api_key="test_key", client=client)
+            quota = await provider.get_account_quota()
+
+        assert quota is not None
+        assert quota["plan_name"] == "Free Plan"
+        assert quota["monthly_limit"] == 250
+        assert quota["used_this_month"] == 12
+        assert quota["remaining"] == 238
 
     asyncio.run(_run())

@@ -41,6 +41,7 @@ def engine_setup():
         discovery_provider=mock_provider,
         verification_provider=mock_provider,
         origin="BUD",
+        max_verifications_per_scan=500,
     )
     return monitoring_engine, Session
 
@@ -129,6 +130,53 @@ def test_monitoring_engine_error_handling(engine_setup):
             assert check_run is not None
             assert check_run.status == "failed"
             assert "Upstream API is unreachable" in check_run.error_message
+
+    asyncio.run(_run())
+
+
+def test_monitoring_engine_verification_quota_and_notifier(engine_setup):
+    _, Session = engine_setup
+
+    class FakeNotifier:
+        channel = "telegram"
+        is_configured = True
+
+        def __init__(self):
+            self.sent = []
+
+        async def send_deal_alert(self, deal, target):
+            self.sent.append(deal)
+            return True
+
+    mock_provider = MockFlightProvider(seed=42)
+    notifier = FakeNotifier()
+    capped_engine = MonitoringEngine(
+        db_session_factory=Session,
+        discovery_provider=mock_provider,
+        verification_provider=mock_provider,
+        notifier=notifier,
+        origin="BUD",
+        max_verifications_per_scan=3,
+    )
+
+    async def _run():
+        summary = await capped_engine.run_scan(verify=True)
+        assert summary["status"] == "completed"
+        assert summary["verifications_used"] == 3
+        assert summary["alerts_sent"] == 3
+        assert len(notifier.sent) == 3
+
+        # Verify persisted deals include target_id and verified=True for the verified ones
+        from roamradar.db.schema import DiscoveredDealORM
+
+        with Session() as db:
+            verified_saved = (
+                db.query(DiscoveredDealORM)
+                .filter(DiscoveredDealORM.is_verified.is_(True))
+                .all()
+            )
+            assert len(verified_saved) == 3
+            assert all(d.target_id is not None for d in verified_saved)
 
     asyncio.run(_run())
 
